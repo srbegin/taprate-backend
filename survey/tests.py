@@ -1,8 +1,8 @@
 """
 Tests for the product layer (per-product subscriptions, X-Product scoping,
 brand config, billing, NFC tag claims, brand-aware email, the 0018 data
-migration) and for issues questions (builder, submit, deduped alerts,
-insights, issue alert email).
+migration), issues questions (builder, submit, deduped alerts, insights,
+issue alert email) and placards (batches/exports, pairing, claim, sessions).
 
 Run against Postgres (DATABASE_URL) with a Redis cache (REDIS_URL), e.g.:
     DATABASE_URL=postgresql://postgres:postgres@localhost:5432/taprate \\
@@ -21,8 +21,8 @@ from rest_framework.test import APIClient
 
 from . import tasks
 from .models import (
-    Alert, ContactSubmission, IssueOption, Location, NfcTag, Organization, Question,
-    ResponseIssue, Subscription, Survey, SurveyResponse, User,
+    Alert, ContactSubmission, IssueOption, Location, NfcTag, Organization, Placard, PlacardBatch,
+    Question, ResponseIssue, Subscription, Survey, SurveyResponse, User,
 )
 from .products import CLEANPULSE, TAPRATE
 from .views import billing_views
@@ -670,3 +670,169 @@ class IssueAlertEmailTests(IssueQuestionFixture, TestCase):
         with mock.patch('resend.Emails.send') as send:
             tasks.send_issue_alerts([str(a.id) for a in alerts])
         send.assert_not_called()
+
+
+# ── Placards ─────────────────────────────────────────────────────────────────
+
+def make_staff():
+    return User.objects.create_user(username='staff@example.com', email='staff@example.com',
+                                    password='local-test-pw-1234', is_staff=True)
+
+
+class PlacardBatchTests(TestCase):
+
+    def setUp(self):
+        self.staff = make_staff()
+
+    def test_create_batch_makes_unique_readable_codes(self):
+        res = api(self.staff).post('/api/admin/placard-batches/', {'quantity': 25, 'note': 'Oct run'}, format='json')
+        self.assertEqual(res.status_code, 201, res.data)
+        codes = list(Placard.objects.values_list('short_code', flat=True))
+        self.assertEqual(len(codes), 25)
+        self.assertEqual(len(set(codes)), 25)
+        for code in codes:
+            self.assertRegex(code, r'^CP-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}$')
+        self.assertTrue(all(p == 'cleanpulse' for p in Placard.objects.values_list('product', flat=True)))
+
+    def test_batch_size_limits_and_staff_only(self):
+        self.assertEqual(api(self.staff).post('/api/admin/placard-batches/', {'quantity': 0}, format='json').status_code, 400)
+        self.assertEqual(api(self.staff).post('/api/admin/placard-batches/', {'quantity': 501}, format='json').status_code, 400)
+        owner = make_user(make_org(cleanpulse=trial()))
+        self.assertEqual(api(owner).post('/api/admin/placard-batches/', {'quantity': 2}, format='json').status_code, 403)
+
+    def test_exports_csv_and_qr_zip(self):
+        import csv, io, zipfile
+        with mock.patch.dict(os.environ, {'CLEANPULSE_FRONTEND_URL': 'https://cleanpulse.app'}):
+            batch_id = api(self.staff).post('/api/admin/placard-batches/', {'quantity': 3}, format='json').data['id']
+            csv_res = api(self.staff).get(f'/api/admin/placard-batches/{batch_id}/export.csv')
+            zip_res = api(self.staff).get(f'/api/admin/placard-batches/{batch_id}/qr.zip')
+        rows = list(csv.DictReader(io.StringIO(csv_res.content.decode())))
+        self.assertEqual(len(rows), 3)
+        placard = Placard.objects.get(short_code=rows[0]['short_code'])
+        self.assertEqual(rows[0]['url'], f'https://cleanpulse.app/p/{placard.id}')
+        names = zipfile.ZipFile(io.BytesIO(zip_res.content)).namelist()
+        self.assertEqual(sorted(names), sorted(f"{r['short_code']}.svg" for r in rows))
+
+
+class PlacardPairingTests(TestCase):
+
+    def setUp(self):
+        cache.clear()
+        self.staff   = make_staff()
+        self.placard = Placard.objects.create(short_code='CP-AAAA')
+        self.tag     = NfcTag.objects.create(product='cleanpulse')
+
+    def pair(self, **body):
+        return api(self.staff).post('/api/admin/pairing/', body, format='json')
+
+    def test_placard_then_tag(self):
+        self.assertEqual(self.pair(placard_id=str(self.placard.id)).data['waiting_for'], 'tag')
+        res = self.pair(tag_id=str(self.tag.id))
+        self.assertEqual(res.data['status'], 'paired')
+        self.tag.refresh_from_db()
+        self.assertEqual(self.tag.placard, self.placard)
+        self.assertIsNone(api(self.staff).get('/api/admin/pairing/').data['waiting'])
+
+    def test_tag_then_placard(self):
+        self.assertEqual(self.pair(tag_id=str(self.tag.id)).data['waiting_for'], 'placard')
+        self.assertEqual(self.pair(placard_id=str(self.placard.id)).data['status'], 'paired')
+
+    def test_conflicts(self):
+        claimed_tag = NfcTag.objects.create(location=Location.objects.create(
+            organization=make_org(taprate=trial()), name='Desk'))
+        self.assertEqual(self.pair(tag_id=str(claimed_tag.id)).status_code, 409)
+        self.pair(placard_id=str(self.placard.id))
+        self.pair(tag_id=str(self.tag.id))
+        self.assertEqual(self.pair(placard_id=str(self.placard.id)).status_code, 409)   # already paired
+        self.assertEqual(self.pair(tag_id=str(self.tag.id)).status_code, 409)
+
+    def test_other_products_tag_rejected(self):
+        taprate_tag = NfcTag.objects.create(product='taprate')
+        self.pair(placard_id=str(self.placard.id))
+        self.assertEqual(self.pair(tag_id=str(taprate_tag.id)).status_code, 409)
+
+    def test_staff_only(self):
+        owner = make_user(make_org(cleanpulse=trial()))
+        self.assertEqual(api(owner).post('/api/admin/pairing/', {'placard_id': str(self.placard.id)},
+                                         format='json').status_code, 403)
+
+
+class PlacardClaimAndSessionTests(TestCase):
+
+    def setUp(self):
+        cache.clear()
+        self.org  = make_org(cleanpulse=trial())
+        self.user = make_user(self.org)
+        self.placard = Placard.objects.create(short_code='CP-BBBB')
+        self.tag     = NfcTag.objects.create(product='cleanpulse', placard=self.placard)
+
+    def claim(self, user=None, product=CLEANPULSE, **body):
+        return api(user or self.user, product).post(f'/api/placards/{self.placard.id}/claim/', body, format='json')
+
+    def test_claim_new_location_gets_default_restroom_survey(self):
+        res = self.claim(location_name="Men's Room")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertTrue(res.data['created_location'])
+        location = Location.objects.get(id=res.data['location']['id'])
+        self.assertEqual((location.product, location.name), (CLEANPULSE, "Men's Room"))
+        survey = location.survey
+        self.assertEqual(survey.name, 'Restroom Check')
+        self.assertEqual([q.question_type for q in survey.questions.all()], ['rating', 'issues'])
+        self.assertEqual(survey.questions.get(question_type='issues').options.count(), 5)
+        self.tag.refresh_from_db()
+        self.assertEqual((self.tag.organization, self.tag.location), (self.org, None))   # tag follows the placard
+
+    def test_second_location_reuses_the_survey_and_reclaim_moves(self):
+        first = self.claim(location_name='Restroom 1').data['location']['id']
+        other = Placard.objects.create(short_code='CP-CCCC')
+        api(self.user, CLEANPULSE).post(f'/api/placards/{other.id}/claim/', {'location_name': 'Restroom 2'}, format='json')
+        self.assertEqual(Survey.objects.filter(organization=self.org, product=CLEANPULSE).count(), 1)
+        moved = self.claim(location_id=str(Location.objects.get(name='Restroom 2').id))
+        self.assertEqual(moved.status_code, 200)
+        self.placard.refresh_from_db()
+        self.assertNotEqual(str(self.placard.location_id), first)
+
+    def test_claim_rules(self):
+        self.assertEqual(self.claim(product=TAPRATE, location_name='x').status_code, 403)    # no TapRate access…
+        both = make_user(make_org(name='Both', cleanpulse=trial(), taprate=trial()), email='b@example.com')
+        self.assertEqual(self.claim(user=both, product=TAPRATE, location_name='x').status_code, 400)   # wrong brand
+        self.assertEqual(self.claim().status_code, 400)                                        # nothing chosen
+        self.claim(location_name='Mine')
+        self.assertEqual(self.claim(user=both, location_name='Theirs').status_code, 403)      # someone else's
+
+    def test_lookup_by_printed_code(self):
+        res = api(self.user).get('/api/placards/code/cp bbbb/')
+        self.assertEqual((res.status_code, res.data['id']), (200, str(self.placard.id)))
+        self.assertEqual(api().get('/api/placards/code/CP-BBBB/').status_code, 401)
+
+    def test_sessions_by_qr_and_tag_follow_the_placard(self):
+        self.assertEqual(APIClient().post(f'/api/placards/{self.placard.id}/session/').status_code, 404)  # unclaimed
+        self.claim(location_name='Restroom')
+        qr = APIClient().post(f'/api/placards/{self.placard.id}/session/', {'via': 'qr'}, format='json')
+        self.assertEqual(qr.status_code, 201)
+        survey = APIClient().get(f"/api/survey/{qr.data['token']}/").data
+        self.assertEqual(survey['location_name'], 'Restroom')
+        tap = APIClient().post(f'/api/tags/{self.tag.id}/session/')
+        self.assertEqual(tap.status_code, 201)
+        status_ = APIClient().get(f'/api/tags/{self.tag.id}/').data
+        self.assertEqual((status_['claimed'], status_['placard_id'], status_['product']),
+                         (True, str(self.placard.id), 'cleanpulse'))
+
+    def test_placard_session_rate_limited_per_ip(self):
+        self.claim(location_name='Restroom')
+        url = f'/api/placards/{self.placard.id}/session/'
+        with mock.patch.dict(os.environ, {'DISABLE_RATE_LIMIT': 'false'}):
+            self.assertEqual(APIClient().post(url).status_code, 201)
+            self.assertEqual(APIClient().post(url).status_code, 429)
+
+    def test_inactive_location_stops_sessions(self):
+        location_id = self.claim(location_name='Restroom').data['location']['id']
+        Location.objects.filter(id=location_id).update(active=False)
+        self.assertEqual(APIClient().post(f'/api/placards/{self.placard.id}/session/').status_code, 404)
+        self.assertEqual(APIClient().post(f'/api/tags/{self.tag.id}/session/').status_code, 404)
+
+    def test_taprate_tag_claim_refuses_placard_tags(self):
+        both = make_user(make_org(name='T', taprate=trial()), email='t@example.com')
+        loc = Location.objects.create(organization=both.organization, name='Desk')
+        res = api(both).post(f'/api/tags/{self.tag.id}/', {'location_id': str(loc.id)}, format='json')
+        self.assertEqual(res.status_code, 409)

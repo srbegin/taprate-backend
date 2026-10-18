@@ -1,7 +1,7 @@
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
-from django.db.models import Count, Exists, OuterRef
+from django.db.models import Count, Exists, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -9,7 +9,10 @@ from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from ..models import Location, NfcTag, Organization, SurveyResponse
+from ..models import Location, NfcTag, Organization, Placard, SurveyResponse
+
+# A tag is claimed if it links to a location directly or via its claimed placard.
+TAG_CLAIMED = Q(location__isnull=False) | Q(placard__location__isnull=False)
 from ..products import TAPRATE
 from ..utils.responses import list_response
 
@@ -53,8 +56,11 @@ class AdminOverviewView(APIView):
                                      created_at__gte=thirty_days_ago
                                  ).count(),
             'tags_total':        NfcTag.objects.count(),
-            'tags_claimed':      NfcTag.objects.filter(location__isnull=False).count(),
-            'tags_unclaimed':    NfcTag.objects.filter(location__isnull=True).count(),
+            'tags_claimed':      NfcTag.objects.filter(TAG_CLAIMED).count(),
+            'tags_unclaimed':    NfcTag.objects.exclude(TAG_CLAIMED).count(),
+            'placards_total':    Placard.objects.count(),
+            'placards_paired':   Placard.objects.filter(nfc_tag__isnull=False).count(),
+            'placards_claimed':  Placard.objects.filter(location__isnull=False).count(),
         })
 
 
@@ -95,7 +101,7 @@ class AdminTagListView(APIView):
     def get(self, request):
         tags = (
             NfcTag.objects
-            .select_related('organization', 'location')
+            .select_related('organization', 'location', 'placard__location')
             .order_by('-created_at')
         )
 
@@ -106,17 +112,19 @@ class AdminTagListView(APIView):
         elif status_filter == 'claimed':
             tags = tags.filter(organization__isnull=False)
 
-        data = [
-            {
+        data = []
+        for tag in tags:
+            location = tag.placard.location if tag.placard else tag.location
+            data.append({
                 'id':            str(tag.id),
-                'claimed':       tag.location is not None,
+                'product':       tag.product or None,
+                'placard_code':  tag.placard.short_code if tag.placard else None,
+                'claimed':       location is not None,
                 'org_name':      tag.organization.name if tag.organization else None,
-                'location_name': tag.location.name if tag.location else None,
+                'location_name': location.name if location else None,
                 'claimed_at':    tag.claimed_at,
                 'created_at':    tag.created_at,
-            }
-            for tag in tags
-        ]
+            })
         return Response(list_response(data))
 
 

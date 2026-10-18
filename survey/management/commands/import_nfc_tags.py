@@ -1,6 +1,7 @@
 import csv
 from django.core.management.base import BaseCommand
 from survey.models import NfcTag
+from survey.products import PRODUCTS
 
 
 class Command(BaseCommand):
@@ -8,6 +9,8 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument('csv_file', type=str, help='Path to the CSV file')
+        parser.add_argument('--product', choices=sorted(PRODUCTS), default='',
+                            help="Allocate the new tags to a product (default: unallocated)")
 
     def handle(self, *args, **options):
         path = options['csv_file']
@@ -19,7 +22,7 @@ class Command(BaseCommand):
                 uid = row.get('UID list', '').strip()
                 if not uid:
                     continue
-                _, was_created = NfcTag.objects.get_or_create(id=uid)
+                _, was_created = NfcTag.objects.get_or_create(id=uid, defaults={'product': options['product']})
                 if was_created:
                     created += 1
                 else:

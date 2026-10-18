@@ -16,6 +16,9 @@ from .views import (
     IncentiveListCreateView, IncentiveDetailView, IncentiveAssignView,
     RedeemValidateView, RedeemUseView,
     ContactSubmissionView,
+    PlacardDetailView, PlacardSessionView, PlacardByCodeView, PlacardClaimView,
+    AdminPlacardBatchListView, AdminPlacardBatchExportView, AdminPlacardListView,
+    AdminPlacardActionView, AdminPairingView,
     DemoSessionView,
     AdminContactListView,
     AdminContactDetailView,
@@ -75,6 +78,12 @@ urlpatterns = [
     path('tags/<uuid:tag_id>/',             NfcTagView.as_view()),
     path('tags/<uuid:tag_id>/session/',     TagSessionView.as_view()),
 
+    # Placards — public entry, business claim
+    path('placards/code/<str:code>/',               PlacardByCodeView.as_view()),
+    path('placards/<uuid:pk>/',                     PlacardDetailView.as_view()),
+    path('placards/<uuid:pk>/session/',             PlacardSessionView.as_view()),
+    path('placards/<uuid:pk>/claim/',               PlacardClaimView.as_view()),
+
     # Contact form (public)
     path('contact/', ContactSubmissionView.as_view()),
 
@@ -92,6 +101,13 @@ urlpatterns = [
     path('admin/orgs/<uuid:org_id>/locations/',     AdminOrgLocationsView.as_view()),
     path('admin/contacts/',                         AdminContactListView.as_view()),
     path('admin/contacts/<uuid:pk>/',               AdminContactDetailView.as_view()),
+    path('admin/placard-batches/',                  AdminPlacardBatchListView.as_view()),
+    path('admin/placard-batches/<uuid:pk>/export.csv', AdminPlacardBatchExportView.as_view(), {'fmt': 'csv'}),
+    path('admin/placard-batches/<uuid:pk>/qr.zip',  AdminPlacardBatchExportView.as_view(), {'fmt': 'zip'}),
+    path('admin/placards/',                         AdminPlacardListView.as_view()),
+    path('admin/placards/<uuid:pk>/unpair/',        AdminPlacardActionView.as_view(), {'action': 'unpair'}),
+    path('admin/placards/<uuid:pk>/release/',       AdminPlacardActionView.as_view(), {'action': 'release'}),
+    path('admin/pairing/',                          AdminPairingView.as_view()),
 
     # Billing
     path('billing/checkout/', CheckoutView.as_view()),

@@ -39,15 +39,17 @@ class NfcTagView(APIView):
 
     def get(self, request, tag_id):
         """Public — check if tag is claimed."""
-        tag = get_object_or_404(NfcTag, id=tag_id)
-        # product lets the taprate.app claim page forward Cleanpulse tags to cleanpulse.app
-        if tag.location:
-            return Response({
-                'claimed': True,
-                'location_id': str(tag.location.id),
-                'product': tag.product or None,
-            })
-        return Response({'claimed': False, 'product': tag.product or None})
+        tag = get_object_or_404(NfcTag.objects.select_related('placard'), id=tag_id)
+        # product lets the taprate.app claim page forward Cleanpulse tags to cleanpulse.app;
+        # a paired tag is claimed when its placard is.
+        placard  = tag.placard
+        location_id = placard.location_id if placard else tag.location_id
+        return Response({
+            'claimed':     location_id is not None,
+            'location_id': str(location_id) if location_id else None,
+            'product':     tag.product or None,
+            'placard_id':  str(placard.id) if placard else None,
+        })
 
     def post(self, request, tag_id):
         """Authenticated — claim or reassign tag to a location."""
@@ -64,6 +66,13 @@ class NfcTagView(APIView):
         )
 
         tag = get_object_or_404(NfcTag, id=tag_id)
+
+        # Tags on placards are claimed by claiming the placard
+        if tag.placard_id:
+            return Response(
+                {'detail': 'This tag is part of a placard — scan or tap it to set it up.'},
+                status=status.HTTP_409_CONFLICT
+            )
 
         # Block if already owned by a different org
         if tag.organization and tag.organization != request.user.organization:
@@ -105,15 +114,15 @@ class TagSessionView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request, tag_id):
-        tag = get_object_or_404(NfcTag, id=tag_id)
+        tag = get_object_or_404(NfcTag.objects.select_related('placard__location', 'location'), id=tag_id)
 
-        if not tag.location:
+        # Paired tags follow their placard; others link straight to a location.
+        location = tag.placard.location if tag.placard else tag.location
+        if not location or not location.active:
             return Response(
                 {'detail': 'This tag has not been claimed yet.'},
                 status=status.HTTP_404_NOT_FOUND,
             )
-
-        location = tag.location
 
         if not location.survey:
             return Response(

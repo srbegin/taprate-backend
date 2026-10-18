@@ -1,6 +1,7 @@
 from django.contrib import admin
 from .models import (
     Organization, Subscription, User, Survey, Incentive, Location, SurveyResponse, Alert, NfcTag,
+    Placard, PlacardBatch,
 )
 
 admin.site.register(Organization)
@@ -12,6 +13,8 @@ admin.site.register(Location)
 admin.site.register(SurveyResponse)
 admin.site.register(Alert)
 admin.site.register(NfcTag)
+admin.site.register(Placard)
+admin.site.register(PlacardBatch)
 
 # from django.contrib import admin
 # from django.db.models import Avg, Count

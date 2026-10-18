@@ -3,7 +3,7 @@ from django.db import models
 from django.contrib.auth.models import AbstractUser
 from django.utils import timezone
 
-from .products import PRODUCT_CHOICES, TAPRATE
+from .products import CLEANPULSE, PRODUCT_CHOICES, TAPRATE
 
 
 SUBSCRIPTION_STATUS_CHOICES = [
@@ -317,6 +317,79 @@ class IncentiveWin(models.Model):
         return f"{self.code} — {self.incentive.name if self.incentive else 'deleted incentive'}"
 
 
+# Printed on each placard (e.g. "CP-7K3Q"). No 0/O, 1/I/L — easy to read aloud or type.
+SHORT_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+SHORT_CODE_PREFIX   = {CLEANPULSE: 'CP', TAPRATE: 'TR'}
+
+
+class PlacardBatch(models.Model):
+    """One print run of placards (the vendor gets its CSV / QR images)."""
+    id         = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    product    = _product_field(default=CLEANPULSE)
+    quantity   = models.PositiveIntegerField()
+    note       = models.CharField(max_length=200, blank=True)
+    created_by = models.ForeignKey(
+                     'User', null=True, blank=True, on_delete=models.SET_NULL, related_name='placard_batches'
+                 )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.product} batch of {self.quantity} ({self.created_at:%Y-%m-%d})"
+
+
+class Placard(models.Model):
+    """
+    A physical sign — the thing a business claims. Its id is what the printed
+    QR code encodes ({brand site}/p/<id>). An NFC tag stuck on it is paired via
+    NfcTag.placard; customers reach the same location by scanning or tapping.
+    Several placards can report to one location (e.g. inside + outside a door).
+    """
+    id           = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    short_code   = models.CharField(max_length=12, unique=True)
+    product      = _product_field(default=CLEANPULSE)
+    batch        = models.ForeignKey(
+                       PlacardBatch, null=True, blank=True, on_delete=models.SET_NULL, related_name='placards'
+                   )
+    organization = models.ForeignKey(
+                       # SET_NULL: placards are physical hardware; survive org deletion.
+                       Organization, null=True, blank=True, on_delete=models.SET_NULL, related_name='placards'
+                   )
+    location     = models.ForeignKey(
+                       'Location', null=True, blank=True, on_delete=models.SET_NULL, related_name='placards'
+                   )
+    claimed_at   = models.DateTimeField(null=True, blank=True)
+    created_at   = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['short_code']
+
+    def __str__(self):
+        return self.short_code
+
+    @property
+    def is_claimed(self):
+        return self.location_id is not None
+
+    @staticmethod
+    def new_short_code(product):
+        import secrets
+        prefix = SHORT_CODE_PREFIX.get(product, 'XX')
+        for _ in range(50):
+            code = f"{prefix}-{''.join(secrets.choice(SHORT_CODE_ALPHABET) for _ in range(4))}"
+            if not Placard.objects.filter(short_code=code).exists():
+                return code
+        raise RuntimeError('Could not generate a unique placard short code.')
+
+    @staticmethod
+    def normalize_code(value):
+        """'cp7k3q', 'CP 7K3Q', 'cp-7k3q' → 'CP-7K3Q'."""
+        raw = ''.join(ch for ch in (value or '').upper() if ch.isalnum())
+        return f"{raw[:2]}-{raw[2:]}" if len(raw) > 2 else raw
+
+
 class NfcTag(models.Model):
     id           = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     organization = models.ForeignKey(
@@ -331,6 +404,11 @@ class NfcTag(models.Model):
                    )
     # '' = unallocated stock. Set when allocated/claimed; must match its location's product.
     product      = _product_field(default='', blank=True)
+    # Paired at assembly. A paired tag follows its placard's location (tag.location
+    # stays empty); unpaired TapRate tags keep linking straight to a location.
+    placard      = models.OneToOneField(
+                       Placard, null=True, blank=True, on_delete=models.SET_NULL, related_name='nfc_tag'
+                   )
     claimed_at   = models.DateTimeField(null=True, blank=True)
     created_at   = models.DateTimeField(auto_now_add=True)
 
