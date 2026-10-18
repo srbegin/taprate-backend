@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 load_dotenv()
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -96,7 +97,9 @@ MIDDLEWARE = [
 ]
 
 CORS_ALLOWED_ORIGINS = [
-    'http://localhost:3000', 'https://taprate.app', 'https://cleanpulse-api.fly.dev', 'https://cleanpulse.vercel.app',
+    'http://localhost:3000',   # TapRate app (local dev)
+    'http://localhost:3001',   # Cleanpulse app (local dev)
+    'https://taprate.app', 'https://cleanpulse-api.fly.dev', 'https://cleanpulse.vercel.app',
 ]
 
 CORS_ALLOW_METHODS = ['DELETE', 'GET', 'OPTIONS', 'PATCH', 'POST', 'PUT']
@@ -232,6 +235,15 @@ if REDIS_URL:
 _cors = os.environ.get('CORS_ALLOWED_ORIGINS')
 if _cors:
     CORS_ALLOWED_ORIGINS = [o for o in _cors.split(',') if o]
+
+# Each brand's own site must always be able to call the API from the browser,
+# whatever CORS_ALLOWED_ORIGINS lists. Origins are scheme://host only.
+for _site in (os.environ.get('FRONTEND_URL', 'https://taprate.app'),
+              os.environ.get('CLEANPULSE_FRONTEND_URL', 'https://cleanpulse.app')):
+    _parts = urlsplit(_site.strip())
+    _origin = f'{_parts.scheme}://{_parts.netloc}' if _parts.scheme and _parts.netloc else ''
+    if _origin and _origin not in CORS_ALLOWED_ORIGINS:
+        CORS_ALLOWED_ORIGINS.append(_origin)
 
 _csrf = os.environ.get('CSRF_TRUSTED_ORIGINS')
 if _csrf:
