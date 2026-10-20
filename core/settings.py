@@ -222,7 +222,10 @@ STATIC_URL = 'static/'
 DATABASE_URL = os.environ.get('DATABASE_URL')
 if DATABASE_URL:
     import dj_database_url
-    DATABASES['default'] = dj_database_url.parse(DATABASE_URL, conn_max_age=600)
+    # conn_health_checks: verify a persistent connection before reusing it. Without
+    # it, the first request after the DB side drops an idle connection gets a 500
+    # (seen 2026-10-20 after ~7 min idle on a tag lookup).
+    DATABASES['default'] = dj_database_url.parse(DATABASE_URL, conn_max_age=600, conn_health_checks=True)
 
 # Redis — override with Fly/Upstash URL
 REDIS_URL = os.environ.get('REDIS_URL')
@@ -257,41 +260,44 @@ STORAGES = {
     'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage'},
 }
 
-# LOGGING = {
-#     'version': 1,
-#     'disable_existing_loggers': False,
-#     'formatters': {
-#         'simple': {
-#             'format': '[{levelname}] {name}: {message}',
-#             'style': '{',
-#         },
-#     },
-#     'handlers': {
-#         'console': {
-#             'class': 'logging.StreamHandler',
-#             'formatter': 'simple',
-#         },
-#     },
-#     'root': {
-#         'handlers': ['console'],
-#         'level': 'WARNING',
-#     },
-#     'loggers': {
-#         'django': {
-#             'handlers': ['console'],
-#             'level': 'DEBUG' if DEBUG else 'INFO',
-#             'propagate': False,
-#         },
-#         'django.request': {
-#             'handlers': ['console'],
-#             'level': 'INFO',
-#             'propagate': False,
-#         },
-#         # Captures all survey.* loggers (tasks.py, views, etc.)
-#         'survey': {
-#             'handlers': ['console'],
-#             'level': 'DEBUG' if DEBUG else 'INFO',
-#             'propagate': False,
-#         },
-#     },
-# }
+# Log to stdout so Fly captures it. django.request logs unhandled exceptions
+# (500s) at ERROR with a traceback — without this config they were silent in
+# production. 4xx noise stays out (django.request at ERROR).
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'simple': {
+            'format': '[{levelname}] {name}: {message}',
+            'style': '{',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'formatter': 'simple',
+        },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': 'WARNING',
+    },
+    'loggers': {
+        'django': {
+            'handlers': ['console'],
+            'level': 'WARNING',
+            'propagate': False,
+        },
+        'django.request': {
+            'handlers': ['console'],
+            'level': 'ERROR',
+            'propagate': False,
+        },
+        # Captures all survey.* loggers (tasks.py, views, etc.)
+        'survey': {
+            'handlers': ['console'],
+            'level': 'DEBUG' if DEBUG else 'INFO',
+            'propagate': False,
+        },
+    },
+}
