@@ -192,6 +192,30 @@ class PlacardClaimView(APIView):
         })
 
 
+class BusinessPlacardListView(APIView):
+    """GET /api/dashboard/placards/ — the business's placards and where each one reports."""
+    permission_classes = [IsAuthenticated, HasActiveAccess]
+
+    def get(self, request):
+        placards = (
+            Placard.objects
+            .filter(organization=request.user.organization, product=get_product(request))
+            .select_related('location', 'nfc_tag')
+            .order_by('location__name', 'short_code')
+        )
+        data = [
+            {
+                'id':         str(p.id),
+                'short_code': p.short_code,
+                'has_nfc':    hasattr(p, 'nfc_tag'),
+                'location':   {'id': str(p.location.id), 'name': p.location.name} if p.location else None,
+                'claimed_at': p.claimed_at,
+            }
+            for p in placards
+        ]
+        return Response(list_response(data))
+
+
 # ── Staff: batches ────────────────────────────────────────────────────────────
 
 class AdminPlacardBatchListView(APIView):

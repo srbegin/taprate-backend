@@ -8,7 +8,7 @@ import json
 from datetime import timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from django.db.models import Avg, Count, FloatField
+from django.db.models import Avg, Count, FloatField, Max
 from django.db.models.functions import TruncDate
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -25,7 +25,8 @@ from ..serializers import (
     SurveySerializer, SurveyWriteSerializer,
 )
 from ..utils.responses import list_response
-from ..products import get_brand, get_product
+from ..defaults import default_survey_for
+from ..products import CLEANPULSE, get_brand, get_product
 from .billing_views import OVERAGE_PRICE_PER_LOCATION, _sync_overage_quantity, location_usage
 
 
@@ -62,7 +63,11 @@ class LocationListView(APIView):
         serializer = LocationSerializer(data=request.data, context={'request': request})
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        serializer.save(organization=org, product=product)
+        # Cleanpulse never starts blank: a new restroom gets the default survey.
+        extra = {}
+        if product == CLEANPULSE and not serializer.validated_data.get('survey'):
+            extra['survey'] = default_survey_for(org, product)
+        serializer.save(organization=org, product=product, **extra)
 
         # Sync overage quantity to Stripe for active paid subscribers.
         # No-op for trial orgs — they have no Stripe subscription yet.
@@ -98,6 +103,93 @@ class LocationDetailView(APIView):
         location.delete()
         _sync_overage_quantity(request.user.organization, location.product)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class LocationResolveAlertsView(APIView):
+    """
+    POST /api/dashboard/locations/<pk>/resolve-alerts/ — "Mark done": resolve
+    every open alert (issues + low ratings) for one location, e.g. after the
+    restroom has been cleaned and restocked. Issue alerts re-arm.
+    """
+    permission_classes = [IsAuthenticated, HasActiveAccess]
+
+    def post(self, request, pk):
+        location = get_object_or_404(
+            Location, id=pk, organization=request.user.organization, product=get_product(request),
+        )
+        resolved = Alert.objects.filter(location=location, status__in=Alert.OPEN_STATUSES).update(
+            status='resolved', resolved_at=timezone.now(),
+        )
+        return Response({'resolved': resolved})
+
+
+class StatusView(APIView):
+    """
+    GET /api/dashboard/status/ — one call for the Cleanpulse "Today" screen:
+    every active location with its open alerts, 7-day rating, last report and
+    placard count. Test responses are excluded.
+    """
+    permission_classes = [IsAuthenticated, HasActiveAccess]
+
+    def get(self, request):
+        org     = request.user.organization
+        product = get_product(request)
+        since   = timezone.now() - timedelta(days=7)
+
+        locations = list(
+            Location.objects
+            .filter(organization=org, product=product, active=True)
+            .select_related('survey')
+            .annotate(placard_count=Count('placards', distinct=True))
+            .order_by('name')
+        )
+        ids = [loc.id for loc in locations]
+
+        alerts_by_location = {}
+        open_alerts = (
+            Alert.objects
+            .filter(location_id__in=ids, status__in=Alert.OPEN_STATUSES, survey_response__is_test=False)
+            .select_related('location', 'survey_response')
+            .order_by('-created_at')
+        )
+        for alert in open_alerts:
+            alerts_by_location.setdefault(alert.location_id, []).append(AlertListView._serialize(alert))
+
+        ratings = {
+            row['location_id']: row for row in
+            SurveyResponse.objects
+            .filter(location_id__in=ids, is_test=False, rating__isnull=False, created_at__gte=since)
+            .values('location_id')
+            .annotate(avg=Avg('rating', output_field=FloatField()), count=Count('id'))
+        }
+        last_seen = {
+            row['location_id']: row['last'] for row in
+            SurveyResponse.objects
+            .filter(location_id__in=ids, is_test=False)
+            .values('location_id')
+            .annotate(last=Max('created_at'))
+        }
+
+        data = []
+        for loc in locations:
+            stats = ratings.get(loc.id)
+            data.append({
+                'id':               str(loc.id),
+                'name':             loc.name,
+                'survey_id':        str(loc.survey_id) if loc.survey_id else None,
+                'survey_name':      loc.survey.name if loc.survey else None,
+                'placard_count':    loc.placard_count,
+                'open_alerts':      alerts_by_location.get(loc.id, []),
+                'avg_rating_7d':    round(stats['avg'], 1) if stats else None,
+                'ratings_7d':       stats['count'] if stats else 0,
+                'last_response_at': last_seen[loc.id].isoformat() if loc.id in last_seen else None,
+            })
+
+        return Response({
+            'locations':        data,
+            'needs_attention':  sum(1 for d in data if d['open_alerts']),
+            'open_alert_count': sum(len(d['open_alerts']) for d in data),
+        })
 
 
 class LocationPreviewView(APIView):

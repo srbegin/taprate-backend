@@ -836,3 +836,78 @@ class PlacardClaimAndSessionTests(TestCase):
         loc = Location.objects.create(organization=both.organization, name='Desk')
         res = api(both).post(f'/api/tags/{self.tag.id}/', {'location_id': str(loc.id)}, format='json')
         self.assertEqual(res.status_code, 409)
+
+
+# ── Cleanpulse dashboard endpoints ───────────────────────────────────────────
+
+class CleanpulseDashboardTests(TestCase):
+
+    def setUp(self):
+        self.org  = make_org(cleanpulse=trial(), taprate=trial())
+        self.user = make_user(self.org)
+        self.survey = Survey.objects.create(organization=self.org, product=CLEANPULSE, name='Restroom Check')
+        self.rating_q = Question.objects.create(organization=self.org, survey=self.survey, question='Clean?')
+        self.mens   = Location.objects.create(organization=self.org, product=CLEANPULSE, name="Men's", survey=self.survey)
+        self.womens = Location.objects.create(organization=self.org, product=CLEANPULSE, name="Women's", survey=self.survey)
+
+    def answer(self, location, rating, days_ago=0, is_test=False):
+        r = SurveyResponse.objects.create(location=location, survey=self.survey, question=self.rating_q,
+                                          rating=rating, is_test=is_test)
+        if days_ago:
+            SurveyResponse.objects.filter(pk=r.pk).update(created_at=timezone.now() - timedelta(days=days_ago))
+        return r
+
+    def test_status_groups_open_alerts_and_stats_per_location(self):
+        for rating in (4, 2):
+            self.answer(self.mens, rating)
+        self.answer(self.mens, 1, days_ago=10)                      # outside the 7-day window
+        self.answer(self.womens, 1, is_test=True)                   # test — ignored
+        open_alert = Alert.objects.create(survey_response=self.answer(self.mens, 1), location=self.mens,
+                                          kind='issue', issue_label='Out of soap', report_count=3)
+        Alert.objects.create(survey_response=self.answer(self.mens, 1), location=self.mens,
+                             rating=1, status='resolved')
+        Placard.objects.create(short_code='CP-AAAA', organization=self.org, location=self.mens)
+        Location.objects.create(organization=self.org, product=TAPRATE, name='Front desk')   # other product
+
+        data = api(self.user, CLEANPULSE).get('/api/dashboard/status/').data
+        names = [l['name'] for l in data['locations']]
+        self.assertEqual(names, ["Men's", "Women's"])
+        mens = data['locations'][0]
+        self.assertEqual([a['id'] for a in mens['open_alerts']], [str(open_alert.id)])
+        self.assertEqual(mens['open_alerts'][0]['report_count'], 3)
+        self.assertEqual(mens['placard_count'], 1)
+        self.assertEqual(mens['ratings_7d'], 4)                     # 4, 2, 1, 1 (not the 10-day-old one)
+        self.assertEqual(mens['avg_rating_7d'], 2.0)
+        self.assertIsNotNone(mens['last_response_at'])
+        womens = data['locations'][1]
+        self.assertEqual((womens['open_alerts'], womens['ratings_7d'], womens['last_response_at']), ([], 0, None))
+        self.assertEqual((data['needs_attention'], data['open_alert_count']), (1, 1))
+
+    def test_mark_done_resolves_only_that_locations_open_alerts(self):
+        a1 = Alert.objects.create(survey_response=self.answer(self.mens, 1), location=self.mens, rating=1)
+        a2 = Alert.objects.create(survey_response=self.answer(self.mens, 1), location=self.mens,
+                                  kind='issue', issue_label='Trash is full', status='owner_notified')
+        other = Alert.objects.create(survey_response=self.answer(self.womens, 1), location=self.womens, rating=1)
+        res = api(self.user, CLEANPULSE).post(f'/api/dashboard/locations/{self.mens.id}/resolve-alerts/')
+        self.assertEqual(res.data, {'resolved': 2})
+        statuses = dict(Alert.objects.values_list('id', 'status'))
+        self.assertEqual((statuses[a1.id], statuses[a2.id], statuses[other.id]), ('resolved', 'resolved', 'pending'))
+        stranger = make_user(make_org(name='Other', cleanpulse=trial()), email='x@example.com')
+        self.assertEqual(api(stranger, CLEANPULSE).post(
+            f'/api/dashboard/locations/{self.mens.id}/resolve-alerts/').status_code, 404)
+
+    def test_placard_list_is_scoped_to_business_and_product(self):
+        Placard.objects.create(short_code='CP-BBBB', organization=self.org, location=self.womens)
+        Placard.objects.create(short_code='CP-CCCC', organization=self.org, location=self.mens)
+        Placard.objects.create(short_code='TR-DDDD', product=TAPRATE, organization=self.org)
+        Placard.objects.create(short_code='CP-EEEE')                                          # unclaimed stock
+        items = api(self.user, CLEANPULSE).get('/api/dashboard/placards/').data['items']
+        self.assertEqual([(p['short_code'], p['location']['name']) for p in items],
+                         [('CP-CCCC', "Men's"), ('CP-BBBB', "Women's")])
+
+    def test_new_cleanpulse_location_gets_the_default_survey(self):
+        bare = make_user(make_org(name='Fresh', cleanpulse=trial(), taprate=trial()), email='f@example.com')
+        cp = api(bare, CLEANPULSE).post('/api/dashboard/locations/', {'name': 'Restroom'}, format='json')
+        tr = api(bare, TAPRATE).post('/api/dashboard/locations/', {'name': 'Desk'}, format='json')
+        self.assertEqual(Location.objects.get(id=cp.data['id']).survey.name, 'Restroom Check')
+        self.assertIsNone(Location.objects.get(id=tr.data['id']).survey)

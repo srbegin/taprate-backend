@@ -2,7 +2,7 @@ from django.urls import path
 from .views import (
     RegisterView, LoginView, LogoutView, MeView, TokenRefreshView, ChangePasswordView,
     PasswordResetRequestView, PasswordResetConfirmView,
-    LocationListView, LocationDetailView, LocationPreviewView,
+    LocationListView, LocationDetailView, LocationPreviewView, LocationResolveAlertsView, StatusView,
     SurveyListView, SurveyDetailView,
     QuestionListView, QuestionDetailView,
     AlertListView, AlertDetailView,
@@ -16,7 +16,7 @@ from .views import (
     IncentiveListCreateView, IncentiveDetailView, IncentiveAssignView,
     RedeemValidateView, RedeemUseView,
     ContactSubmissionView,
-    PlacardDetailView, PlacardSessionView, PlacardByCodeView, PlacardClaimView,
+    PlacardDetailView, PlacardSessionView, PlacardByCodeView, PlacardClaimView, BusinessPlacardListView,
     AdminPlacardBatchListView, AdminPlacardBatchExportView, AdminPlacardListView,
     AdminPlacardActionView, AdminPairingView,
     DemoSessionView,
@@ -40,6 +40,9 @@ urlpatterns = [
     path('dashboard/locations/<uuid:pk>/',              LocationDetailView.as_view()),
     path('dashboard/locations/<uuid:pk>/qr/',           QRCodeView.as_view()),
     path('dashboard/locations/<uuid:pk>/preview/',      LocationPreviewView.as_view()),
+    path('dashboard/locations/<uuid:pk>/resolve-alerts/', LocationResolveAlertsView.as_view()),
+    path('dashboard/status/',                           StatusView.as_view()),
+    path('dashboard/placards/',                         BusinessPlacardListView.as_view()),
 
     # Dashboard — surveys
     path('dashboard/surveys/',              SurveyListView.as_view()),

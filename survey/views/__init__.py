@@ -9,7 +9,7 @@ from .admin_views import (
     AdminOrgDetailView, AdminOrgTagsView, AdminOrgLocationsView
 )
 from .dashboard_views import (
-    LocationListView, LocationDetailView, LocationPreviewView,
+    LocationListView, LocationDetailView, LocationPreviewView, LocationResolveAlertsView, StatusView,
     SurveyListView, SurveyDetailView,
     QuestionListView, QuestionDetailView,
     CommentFeedView,
@@ -34,7 +34,7 @@ from .contact_views import (
 from .billing_views import CheckoutView, PortalView, StartTrialView, WebhookView
 from .survey_views import PublicSurveyDetailView, SurveyResponseView, QrSessionView
 from .placard_views import (
-    PlacardDetailView, PlacardSessionView, PlacardByCodeView, PlacardClaimView,
+    PlacardDetailView, PlacardSessionView, PlacardByCodeView, PlacardClaimView, BusinessPlacardListView,
     AdminPlacardBatchListView, AdminPlacardBatchExportView, AdminPlacardListView,
     AdminPlacardActionView, AdminPairingView,
 )
