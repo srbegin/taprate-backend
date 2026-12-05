@@ -14,7 +14,10 @@ dj-database-url
 # Cache / Queue
 redis
 django-redis
-celery
+# Pinned: celery/kombu 5.7.0 moved `packaging` into the [redis] extra while the redis
+# transport still imports it — an unpinned rebuild crashed the worker (2026-12-05).
+celery[redis]==5.6.2
+kombu==5.6.2
 
 # Production server & static files
 gunicorn
