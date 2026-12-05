@@ -265,7 +265,10 @@ class AdminPlacardBatchListView(APIView):
 
 class AdminPlacardBatchExportView(APIView):
     """
-    GET admin/placard-batches/<id>/export.csv — short_code,url per placard (for the printer)
+    GET admin/placard-batches/<id>/export.csv — url,short_code,nfc_url per placard. The printer
+                                                generates each QR from column A and prints column B
+                                                beside it; nfc_url (QR URL + ?via=nfc) is what the
+                                                chip gets encoded with in-house.
     GET admin/placard-batches/<id>/qr.zip     — one QR SVG per placard, named by short code
     """
     permission_classes = [IsAdminUser]
@@ -278,9 +281,10 @@ class AdminPlacardBatchExportView(APIView):
         if fmt == 'csv':
             buf = io.StringIO()
             writer = csv.writer(buf)
-            writer.writerow(['short_code', 'url'])
+            writer.writerow(['url', 'short_code', 'nfc_url'])
             for p in placards:
-                writer.writerow([p.short_code, placard_url(p)])
+                url = placard_url(p)
+                writer.writerow([url, p.short_code, f'{url}?via=nfc'])
             response = HttpResponse(buf.getvalue(), content_type='text/csv')
             response['Content-Disposition'] = f'attachment; filename="placards-{stamp}-{batch.product}.csv"'
             return response

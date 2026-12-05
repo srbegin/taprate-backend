@@ -706,10 +706,13 @@ class PlacardBatchTests(TestCase):
             batch_id = api(self.staff).post('/api/admin/placard-batches/', {'quantity': 3}, format='json').data['id']
             csv_res = api(self.staff).get(f'/api/admin/placard-batches/{batch_id}/export.csv')
             zip_res = api(self.staff).get(f'/api/admin/placard-batches/{batch_id}/qr.zip')
+        lines = csv_res.content.decode().splitlines()
+        self.assertEqual(lines[0], 'url,short_code,nfc_url')   # printer: QR from column A, code in B
         rows = list(csv.DictReader(io.StringIO(csv_res.content.decode())))
         self.assertEqual(len(rows), 3)
         placard = Placard.objects.get(short_code=rows[0]['short_code'])
         self.assertEqual(rows[0]['url'], f'https://cleanpulse.app/p/{placard.id}')
+        self.assertEqual(rows[0]['nfc_url'], f'https://cleanpulse.app/p/{placard.id}?via=nfc')
         names = zipfile.ZipFile(io.BytesIO(zip_res.content)).namelist()
         self.assertEqual(sorted(names), sorted(f"{r['short_code']}.svg" for r in rows))
 
