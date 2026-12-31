@@ -4,8 +4,8 @@ replaced, put back. The only place retired_at / problem / replaced_by change.
 
   missing  → retired at once; a replacement is queued for staff to send
   damaged  → keeps working; retired when its replacement is set up
-  replaced → the new placard takes over the restroom and position; reports stay
-             with the old one
+  replaced → the new placard takes over the restroom, stall and steps; reports
+             stay with the old one
 
 A placard that was in use and then goes quiet may be gone without anyone noticing,
 so the business is asked once by email (see quiet() and tasks.check_quiet_displays).
@@ -43,6 +43,20 @@ class DisplayConflict(Exception):
 
 def clean_position(value):
     return ' '.join(str(value or '').split())[:Placard._meta.get_field('position').max_length]
+
+
+STEP_FIELDS = ['ask_rating', 'ask_issues']
+
+
+def set_steps(placard, data):
+    """Apply any ask_rating / ask_issues in `data` (unsaved). ValueError if none would be left on."""
+    for field in STEP_FIELDS:
+        if field in data:
+            if not isinstance(data[field], bool):
+                raise ValueError(f'{field} must be true or false.')
+            setattr(placard, field, data[field])
+    if not (placard.ask_rating or placard.ask_issues):
+        raise ValueError('Keep at least one step on: the rating or the issues.')
 
 
 def _lock(placard_id):

@@ -14,7 +14,7 @@ from html import escape
 from celery import shared_task
 from django.core.management import call_command
 
-from .products import DEFAULT_PRODUCT, TAPRATE, get_brand
+from .products import CLEANPULSE, DEFAULT_PRODUCT, TAPRATE, get_brand
 
 logger = logging.getLogger(__name__)
 
@@ -300,6 +300,19 @@ def _alert_recipient(org):
     return owner.email if owner else None
 
 
+def _where(alert):
+    """'Men's Room, Stall 2' — the stall only when the report came from one."""
+    return ', '.join(filter(None, [alert.location.name, alert.survey_response.position]))
+
+
+def _visit_comment(response):
+    """The visit's comment, which is saved on its first answer only."""
+    if response.comment or not response.session_id:
+        return response.comment or ''
+    return (type(response).objects.filter(session_id=response.session_id)
+            .exclude(comment='').values_list('comment', flat=True).first() or '')
+
+
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def send_alert(self, alert_id):
     """
@@ -340,12 +353,15 @@ def send_alert(self, alert_id):
         return
 
     survey_response   = alert.survey_response
-    location_name     = alert.location.name
+    location_name     = _where(alert)
     rating            = alert.rating
     stars             = '★' * rating + '☆' * (5 - rating)
     brand             = get_brand(alert.location.product)
     dashboard_url     = brand.frontend_url + brand.alerts_dashboard_path
-    comment           = survey_response.comment or ''
+    comment           = _visit_comment(survey_response)
+    # Cleanpulse adds repeats to the open alert; TapRate emails every low rating
+    repeat_note       = ("More low ratings won't email you again until you mark it done."
+                         if brand.product == CLEANPULSE else '')
 
     # Recovery fields
     recovery_triggered  = survey_response.recovery_triggered
@@ -374,20 +390,23 @@ def send_alert(self, alert_id):
             text_lines.append(f"Customer email: {recovery_email_addr}")
         else:
             text_lines.append("Customer did not provide an email.")
+    if repeat_note:
+        text_lines += ['', repeat_note]
     text_lines += ['', f"View your dashboard: {dashboard_url}"]
     text_body = '\n'.join(text_lines)
 
+    # Names and answers are typed by people — escape everything that goes into the HTML.
     # ── Recovery block HTML (conditionally included) ───────────────────────
     if recovery_triggered:
         recovery_comment_html = (
             f'<p style="margin: 10px 0 0; font-size: 14px; color: #374151;">'
-            f'<strong>What went wrong:</strong> {recovery_comment}</p>'
+            f'<strong>What went wrong:</strong> {escape(recovery_comment)}</p>'
             if recovery_comment else ''
         )
         recovery_email_html = (
             f'<p style="margin: 8px 0 0; font-size: 14px; color: #374151;">'
             f'<strong>Customer email:</strong> '
-            f'<a href="mailto:{recovery_email_addr}" style="color: #2563eb;">{recovery_email_addr}</a></p>'
+            f'<a href="mailto:{escape(recovery_email_addr)}" style="color: #2563eb;">{escape(recovery_email_addr)}</a></p>'
             if recovery_email_addr
             else '<p style="margin: 8px 0 0; font-size: 13px; color: #9ca3af;">Customer did not provide an email.</p>'
         )
@@ -411,7 +430,7 @@ def send_alert(self, alert_id):
 
     # ── HTML body ──────────────────────────────────────────────────────────
     comment_html = (
-        f'<p style="margin: 12px 0 0; font-size: 14px; color: #555; font-style: italic;">"{comment}"</p>'
+        f'<p style="margin: 12px 0 0; font-size: 14px; color: #555; font-style: italic;">"{escape(comment)}"</p>'
         if comment else ''
     )
 
@@ -425,7 +444,7 @@ def send_alert(self, alert_id):
         Low rating received
       </h1>
       <p style="font-size: 15px; color: #555; margin: 0 0 24px;">
-        A customer rated their experience at <strong>{location_name}</strong>.
+        A customer rated their experience at <strong>{escape(location_name)}</strong>.
       </p>
 
       <div style="background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 12px;
@@ -446,6 +465,7 @@ def send_alert(self, alert_id):
       </a>
 
       <p style="font-size: 12px; color: #bbb; margin: 32px 0 0;">
+        {repeat_note}
         You're receiving this because your {brand.name} account has alert notifications enabled.
       </p>
     </div>
@@ -476,7 +496,8 @@ def send_alert(self, alert_id):
 def send_issue_alerts(self, alert_ids):
     """
     One email for the issues newly reported in a single submission
-    (e.g. "Restroom 2: Out of soap, Trash is full"). Repeat reports of an
+    (e.g. "Restroom 2: Out of soap, Trash is full"), plus its low rating if
+    that raised an alert too (Cleanpulse). Repeat reports of an
     issue that already has an open alert never get here — they only bump
     the alert's report_count (see survey_views._record_issue_alerts).
 
@@ -486,9 +507,10 @@ def send_issue_alerts(self, alert_ids):
 
     alerts = list(
         Alert.objects.select_related('location__organization', 'survey_response')
-        .filter(id__in=alert_ids, kind='issue')
+        .filter(id__in=alert_ids)
         .order_by('created_at')
     )
+    low_rating = next((a.rating for a in alerts if a.kind == 'low_rating'), None)
     if not alerts:
         logger.warning(f'send_issue_alerts: none of {alert_ids} found')
         return
@@ -506,18 +528,25 @@ def send_issue_alerts(self, alert_ids):
 
     brand         = get_brand(location.product)
     dashboard_url = brand.frontend_url + brand.alerts_dashboard_path
-    labels        = [a.issue_label for a in alerts]
-    comment       = alerts[0].survey_response.comment or ''
+    labels        = [a.issue_label for a in alerts if a.kind == 'issue']
+    comment       = _visit_comment(alerts[0].survey_response)
+    where         = _where(alerts[0])
+    done          = 'mark it done' if brand.product == CLEANPULSE else 'resolve it'     # each dashboard's button
+    repeat_note   = f"Repeat reports of the same issue won't email you again until you {done}."
+    if alerts[0].survey_response.position:
+        repeat_note += " That includes other stalls: your dashboard lists every stall that reported it."
 
-    subject = f"Issue reported — {location.name}: {', '.join(labels)}"
+    subject = f"Issue reported — {where}: {', '.join(labels)}"
 
-    text_lines = [f"A customer reported {'an issue' if len(labels) == 1 else 'issues'} at {location.name}:", '']
+    text_lines = [f"A customer reported {'an issue' if len(labels) == 1 else 'issues'} at {where}:", '']
     text_lines += [f"  • {label}" for label in labels]
+    if low_rating:
+        text_lines += ['', f"They also rated it {low_rating}/5."]
     if comment:
         text_lines += ['', f"Comment: {comment}"]
     text_lines += [
         '',
-        "Repeat reports won't email you again until you resolve the alert.",
+        repeat_note,
         f"View your dashboard: {dashboard_url}",
     ]
     text_body = '\n'.join(text_lines)
@@ -530,6 +559,11 @@ def send_issue_alerts(self, alert_ids):
         f'<p style="margin: 16px 0 0; font-size: 14px; color: #555; font-style: italic;">&ldquo;{escape(comment)}&rdquo;</p>'
         if comment else ''
     )
+    rating_html = (
+        f'<p style="margin: 16px 0 0; font-size: 14px; color: #555;">They also rated it '
+        f'<span style="color: #111;">{"★" * low_rating}{"☆" * (5 - low_rating)}</span> {low_rating} out of 5.</p>'
+        if low_rating else ''
+    )
     html_body = f"""
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
                 max-width: 480px; margin: 0 auto; padding: 32px 24px; color: #111;">
@@ -540,12 +574,13 @@ def send_issue_alerts(self, alert_ids):
         {'Issue' if len(labels) == 1 else 'Issues'} reported
       </h1>
       <p style="font-size: 15px; color: #555; margin: 0 0 24px;">
-        A customer reported {'an issue' if len(labels) == 1 else 'issues'} at <strong>{escape(location.name)}</strong>.
+        A customer reported {'an issue' if len(labels) == 1 else 'issues'} at <strong>{escape(where)}</strong>.
       </p>
 
       <div style="background: #fff7ed; border: 1px solid #fed7aa; border-radius: 12px;
                   padding: 20px 24px; margin-bottom: 24px;">
         <ul style="margin: 0; padding-left: 18px;">{issues_html}</ul>
+        {rating_html}
         {comment_html}
       </div>
 
@@ -556,7 +591,7 @@ def send_issue_alerts(self, alert_ids):
       </a>
 
       <p style="font-size: 12px; color: #bbb; margin: 32px 0 0;">
-        Repeat reports of the same issue won't email you again until you resolve it.
+        {repeat_note}
         You're receiving this because your {brand.name} account has alert notifications enabled.
       </p>
     </div>

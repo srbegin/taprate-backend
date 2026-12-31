@@ -18,7 +18,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ..permissions import HasActiveAccess
-from ..models import Location, Survey, Question, SurveyResponse, Alert, ResponseIssue
+from ..models import Location, Survey, Question, SurveyResponse, Alert, ResponseIssue, Placard
 from ..serializers import (
     LocationSerializer, OrganizationSerializer,
     QuestionSerializer, QuestionWriteSerializer,
@@ -147,6 +147,7 @@ class StatusView(APIView):
         ids = [loc.id for loc in locations]
 
         alerts_by_location = {}
+        rows_by_location   = {}
         open_alerts = (
             Alert.objects
             .filter(location_id__in=ids, status__in=Alert.OPEN_STATUSES, survey_response__is_test=False)
@@ -155,6 +156,7 @@ class StatusView(APIView):
         )
         for alert in open_alerts:
             alerts_by_location.setdefault(alert.location_id, []).append(AlertListView._serialize(alert))
+            rows_by_location.setdefault(alert.location_id, []).append(alert)
 
         ratings = {
             row['location_id']: row for row in
@@ -171,6 +173,21 @@ class StatusView(APIView):
             .annotate(last=Max('created_at'))
         }
 
+        # What customers wrote about the open alerts, newest first. Repeat reports
+        # aren't emailed, so this is the only place their comments show.
+        comments = {
+            loc_id: list(
+                SurveyResponse.objects
+                .filter(location_id=loc_id, is_test=False)
+                .filter(Q(session_id__in=[a.survey_response.session_id for a in alerts if a.survey_response.session_id])
+                        | Q(created_at__gte=min(a.created_at for a in alerts)))
+                .exclude(comment='')
+                .order_by('-created_at')
+                .values('comment', 'position', 'created_at')[:3]
+            )
+            for loc_id, alerts in rows_by_location.items()
+        }
+
         data = []
         for loc in locations:
             stats = ratings.get(loc.id)
@@ -181,6 +198,7 @@ class StatusView(APIView):
                 'survey_name':      loc.survey.name if loc.survey else None,
                 'placard_count':    loc.placard_count,
                 'open_alerts':      alerts_by_location.get(loc.id, []),
+                'comments':         comments.get(loc.id, []),
                 'avg_rating_7d':    round(stats['avg'], 1) if stats else None,
                 'ratings_7d':       stats['count'] if stats else 0,
                 'last_response_at': last_seen[loc.id].isoformat() if loc.id in last_seen else None,
@@ -194,7 +212,10 @@ class StatusView(APIView):
 
 
 class LocationPreviewView(APIView):
-    """POST /api/dashboard/locations/<pk>/preview/ — mint a session for dashboard preview."""
+    """
+    POST /api/dashboard/locations/<pk>/preview/ — mint a session for dashboard preview.
+    { "placard_id": "<uuid>" } (optional) shows what that placard opens: its stall and steps.
+    """
     permission_classes = [IsAuthenticated, HasActiveAccess]
 
     def post(self, request, pk):
@@ -206,12 +227,15 @@ class LocationPreviewView(APIView):
                 {'detail': 'No survey assigned to this location.'},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        placard_id = request.data.get('placard_id')
+        if placard_id:
+            placard_id = str(get_object_or_404(Placard, id=placard_id, location=location).id)
         token = str(uuid_lib.uuid4())
         # tag_id=None is the signal that marks this as a preview session.
         # survey_views._resolve_session reads this and sets is_test=True on the response.
         cache.set(
             f'survey_session:{token}',
-            json.dumps({'location_id': str(location.id), 'tag_id': None, 'source': 'preview'}),
+            json.dumps({'location_id': str(location.id), 'tag_id': None, 'placard_id': placard_id or None, 'source': 'preview'}),
             60 * 30,
         )
         return Response({'token': token})
@@ -359,6 +383,7 @@ class AlertListView(APIView):
             'rating':           alert.rating,           # low_rating only
             'issue_label':      alert.issue_label,      # issue only
             'report_count':     alert.report_count,     # issue only — repeat reports while open
+            'positions':        alert.positions,        # stalls that reported it
             'last_reported_at': alert.last_reported_at.isoformat() if alert.last_reported_at else None,
             'comment':          alert.survey_response.comment,
             'status':           alert.status,

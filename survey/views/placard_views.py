@@ -9,7 +9,7 @@ Public:
 Business (signed in):
   GET  placards/code/<code>/       look up a placard by its printed short code
   POST placards/<id>/claim/        attach to a location (existing or new), or replace a placard
-  GET  dashboard/placards/, PATCH dashboard/placards/<id>/ (position),
+  GET  dashboard/placards/, PATCH dashboard/placards/<id>/ (stall, steps),
   POST dashboard/placards/<id>/report/ · /restore/   (see displays.py)
 Staff:
   admin/placard-batches/ (+ export.csv, qr.zip), admin/placards/ (+ unpair,
@@ -36,8 +36,9 @@ from rest_framework.views import APIView
 
 from ..defaults import default_survey_for
 from ..displays import (
-    DAMAGED, IN_SERVICE, MISSING, REPLACEMENT_NEEDED, DisplayConflict,
+    DAMAGED, IN_SERVICE, MISSING, REPLACEMENT_NEEDED, STEP_FIELDS, DisplayConflict,
     clean_position, confirm_still_up, hand_over, mark_sent, placard_for_token, report_problem, restore, retire,
+    set_steps,
 )
 from ..models import Location, NfcTag, Placard, PlacardBatch, User
 from ..pairing import PairingConflict, pair, record_use, tag_problem, unpair
@@ -93,6 +94,8 @@ def _admin(placard):
         'last_nfc_at':   placard.last_nfc_at,
         'last_qr_at':    placard.last_qr_at,
         'position':      placard.position,
+        'ask_rating':    placard.ask_rating,
+        'ask_issues':    placard.ask_issues,
         'retired_at':    placard.retired_at,
         'problem':       placard.problem,
         'problem_at':    placard.problem_at,
@@ -236,9 +239,10 @@ class PlacardClaimView(APIView):
     POST /api/placards/<id>/claim/
       { "location_id": "<uuid>" }       add to an existing location, or
       { "location_name": "Men's Room" } create a location (default survey), or
-      { "replaces": "<uuid>" }          take over another placard's location and position,
+      { "replaces": "<uuid>" }          take over another placard's location, stall and steps,
                                         and retire that one
-    "position" (optional) says where in the location it is.
+    Optional: "position" = which stall (blank = whole room); "ask_rating" / "ask_issues"
+    = the survey steps it opens (at least one).
 
     Re-claiming a placard the org already owns moves it to the new location, and
     clears its position unless a new one is sent.
@@ -266,6 +270,10 @@ class PlacardClaimView(APIView):
         replaces      = request.data.get('replaces')
         if not location_id and not location_name and not replaces:
             return Response({'detail': 'Choose a location or enter a name.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            set_steps(placard, request.data)      # checked before a location is created
+        except ValueError as e:
+            return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
             created  = False
@@ -298,14 +306,17 @@ class PlacardClaimView(APIView):
             now = timezone.now()
             if old:
                 placard.position = old.position
-            elif 'position' in request.data:
-                placard.position = clean_position(request.data['position'])
-            elif placard.location_id != location.id:
-                placard.position = ''
+                placard.ask_rating, placard.ask_issues = old.ask_rating, old.ask_issues
+            else:
+                set_steps(placard, request.data)
+                if 'position' in request.data:
+                    placard.position = clean_position(request.data['position'])
+                elif placard.location_id != location.id:
+                    placard.position = ''
             placard.organization = org
             placard.location     = location
             placard.claimed_at   = placard.claimed_at or now
-            placard.save(update_fields=['organization', 'location', 'claimed_at', 'position'])
+            placard.save(update_fields=['organization', 'location', 'claimed_at', 'position', *STEP_FIELDS])
             if old:
                 hand_over(old, placard)
 
@@ -330,6 +341,8 @@ def _business(p):
         'has_nfc':      bool(_tag_type(p)),
         'location':     {'id': str(p.location.id), 'name': p.location.name} if p.location else None,
         'position':     p.position,
+        'ask_rating':   p.ask_rating,
+        'ask_issues':   p.ask_issues,
         'claimed_at':   p.claimed_at,
         'last_used_at': p.last_used_at,
         'retired_at':   p.retired_at,
@@ -358,7 +371,7 @@ class BusinessPlacardListView(APIView):
 
 class BusinessPlacardView(APIView):
     """
-    PATCH dashboard/placards/<id>/           { "position": "Stall 2" }
+    PATCH dashboard/placards/<id>/           { "position": "Stall 2", "ask_rating": false, "ask_issues": true }
     POST  dashboard/placards/<id>/report/    { "problem": "missing" | "damaged" }
     POST  dashboard/placards/<id>/restore/   it turned up / it's fine
     """
@@ -371,8 +384,13 @@ class BusinessPlacardView(APIView):
         if action:
             return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
         placard = self._get(request, pk)
-        placard.position = clean_position(request.data.get('position'))
-        placard.save(update_fields=['position'])
+        if 'position' in request.data:
+            placard.position = clean_position(request.data['position'])
+        try:
+            set_steps(placard, request.data)
+        except ValueError as e:
+            return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        placard.save(update_fields=['position', *STEP_FIELDS])
         return Response(_business(placard))
 
     def post(self, request, pk, action=None):
@@ -573,7 +591,8 @@ class AdminPlacardActionView(APIView):
             placard.organization = placard.location = placard.claimed_at = None
             placard.problem_at   = placard.replacement_sent_at = None
             placard.position     = placard.problem = ''
-            placard.save(update_fields=['organization', 'location', 'claimed_at', 'position',
+            placard.ask_rating   = placard.ask_issues = True
+            placard.save(update_fields=['organization', 'location', 'claimed_at', 'position', *STEP_FIELDS,
                                         'problem', 'problem_at', 'replacement_sent_at'])
             NfcTag.objects.filter(placard=placard).update(organization=None, claimed_at=None)
         return Response(_admin(Placard.objects.get(id=pk)))

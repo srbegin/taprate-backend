@@ -361,8 +361,11 @@ class Placard(models.Model):
                        'Location', null=True, blank=True, on_delete=models.SET_NULL, related_name='placards'
                    )
     claimed_at   = models.DateTimeField(null=True, blank=True)
-    # Where in the restroom: "Exit", "Stall 2", or the business's own words.
+    # Which stall it's in ("Stall 2", "Accessible stall"). Blank = the whole room.
     position     = models.CharField(max_length=40, blank=True)
+    # Which survey steps it opens; at least one (see displays.set_steps).
+    ask_rating   = models.BooleanField(default=True)
+    ask_issues   = models.BooleanField(default=True)
     # Last tap of its chip, assigned or not. Cleared when its tag changes (see pairing.py).
     last_nfc_at  = models.DateTimeField(null=True, blank=True)
     last_qr_at   = models.DateTimeField(null=True, blank=True)
@@ -384,9 +387,18 @@ class Placard(models.Model):
 
     class Meta:
         ordering = ['short_code']
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(ask_rating=True) | models.Q(ask_issues=True),
+                name='placard_asks_something',
+            ),
+        ]
 
     def __str__(self):
         return self.short_code
+
+    def asks(self, question):
+        return self.ask_issues if question.question_type == 'issues' else self.ask_rating
 
     @property
     def is_claimed(self):
@@ -590,9 +602,10 @@ class Alert(models.Model):
                       )
     kind            = models.CharField(max_length=20, choices=KIND_CHOICES, default='low_rating')
     rating          = models.IntegerField(null=True, blank=True)   # low_rating alerts only
-    # ── Issue alerts ──────────────────────────────────────────────────────────
-    # At most one open (pending/owner_notified) alert per location + issue:
-    # repeat reports bump report_count instead of re-alerting. Resolving re-arms.
+    # ── Repeat reports ────────────────────────────────────────────────────────
+    # At most one open (pending/owner_notified) alert per location + issue, and on
+    # Cleanpulse one open low-rating alert per location (rating = the lowest):
+    # repeats bump report_count instead of re-alerting. Resolving re-arms.
     issue_option     = models.ForeignKey(
                            IssueOption, null=True, blank=True,
                            on_delete=models.SET_NULL, related_name='issue_alerts'
@@ -600,6 +613,8 @@ class Alert(models.Model):
     issue_label      = models.CharField(max_length=80, blank=True)
     report_count     = models.IntegerField(default=1)
     last_reported_at = models.DateTimeField(null=True, blank=True)
+    # Stalls that reported it, in order: ["Stall 1", "Stall 3"]. Whole-room placards add nothing.
+    positions        = models.JSONField(default=list, blank=True)
     status          = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     created_at      = models.DateTimeField(auto_now_add=True)
     resolved_at     = models.DateTimeField(null=True, blank=True)

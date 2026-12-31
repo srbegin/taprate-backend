@@ -9,6 +9,7 @@ Run against Postgres (DATABASE_URL) with a Redis cache (REDIS_URL), e.g.:
     REDIS_URL=redis://localhost:6379/9 python manage.py test survey
 """
 import os
+import uuid
 from datetime import timedelta
 from unittest import mock
 
@@ -1015,6 +1016,215 @@ class PlacardClaimAndSessionTests(TestCase):
         loc = Location.objects.create(organization=both.organization, name='Desk')
         res = api(both).post(f'/api/tags/{self.tag.id}/', {'location_id': str(loc.id)}, format='json')
         self.assertEqual(res.status_code, 409)
+
+
+# ── Placard steps and Cleanpulse alerts ──────────────────────────────────────
+
+@mock.patch('survey.tasks.send_alert.delay')
+@mock.patch('survey.tasks.send_issue_alerts.delay')
+class PlacardStepsAndAlertTests(TestCase):
+    """Whole-room and stall placards, the steps each one asks, and what they alert."""
+
+    def setUp(self):
+        cache.clear()
+        self.org  = make_org(cleanpulse=trial())
+        self.user = make_user(self.org)
+        self.room   = Placard.objects.create(short_code='CP-AAAA')
+        self.stall1 = Placard.objects.create(short_code='CP-BBBB')
+        self.stall3 = Placard.objects.create(short_code='CP-CCCC')
+        self.tag    = NfcTag.objects.create(product='cleanpulse', placard=self.stall3)
+        self.location = Location.objects.get(id=self.claim(self.room, location_name="Men's Room").data['location']['id'])
+        for placard, stall in ((self.stall1, 'Stall 1'), (self.stall3, 'Stall 3')):
+            res = self.claim(placard, location_id=str(self.location.id), position=stall, ask_rating=False, ask_issues=True)
+            self.assertEqual(res.status_code, 200, res.data)
+        self.rating_q = self.location.survey.questions.get(question_type='rating')
+        self.issues_q = self.location.survey.questions.get(question_type='issues')
+        self.paper = self.issues_q.options.get(label='Out of toilet paper')
+        self.soap  = self.issues_q.options.get(label='Out of soap')
+
+    def claim(self, placard, **body):
+        return api(self.user, CLEANPULSE).post(f'/api/placards/{placard.id}/claim/', body, format='json')
+
+    def patch(self, placard, **body):
+        return api(self.user, CLEANPULSE).patch(f'/api/dashboard/placards/{placard.id}/', body, format='json')
+
+    def scan(self, placard):
+        return APIClient().post(f'/api/placards/{placard.id}/session/', {'via': 'qr'}, format='json').data['token']
+
+    def load(self, token):
+        return APIClient().get(f'/api/survey/{token}/').data
+
+    def steps(self, token):
+        return [q['question_type'] for q in self.load(token)['survey']['questions']]
+
+    def send(self, placard, issues=None, rating=None, **extra):
+        answers = []
+        if rating is not None:
+            answers.append({'question_id': str(self.rating_q.id), 'rating': rating})
+        if issues is not None:
+            answers.append({'question_id': str(self.issues_q.id), 'issue_ids': [str(o.id) for o in issues]})
+        res = APIClient().post(f'/api/survey/{self.scan(placard)}/response/', {'responses': answers, **extra},
+                               format='json', HTTP_FLY_CLIENT_IP=extra.pop('ip', '203.0.113.9'))
+        self.assertEqual(res.status_code, 201, res.data)
+
+    # Steps
+
+    def test_each_placard_opens_its_own_steps_by_qr_and_tag(self, issue_mail, rating_mail):
+        self.assertEqual(self.steps(self.scan(self.room)), ['rating', 'issues'])
+        for token in (self.scan(self.stall3), APIClient().post(f'/api/tags/{self.tag.id}/session/').data['token']):
+            self.assertEqual(self.steps(token), ['issues'])
+            data = self.load(token)
+            self.assertEqual((data['position'], data['placard_id']), ('Stall 3', str(self.stall3.id)))
+        self.patch(self.room, ask_issues=False)
+        self.assertEqual(self.steps(self.scan(self.room)), ['rating'])
+
+    def test_one_step_always_stays_on(self, issue_mail, rating_mail):
+        self.assertEqual(self.patch(self.stall1, ask_issues=False).status_code, 400)
+        self.assertEqual(self.patch(self.stall1, ask_issues='no').status_code, 400)
+        self.assertEqual(self.patch(self.stall1, ask_rating=True, ask_issues=False).status_code, 200)
+        new = Placard.objects.create(short_code='CP-DDDD')
+        self.assertEqual(self.claim(new, location_name='Extra', ask_rating=False, ask_issues=False).status_code, 400)
+        self.assertFalse(Location.objects.filter(name='Extra').exists())
+
+    def test_editing_steps_keeps_the_stall_and_the_reverse(self, issue_mail, rating_mail):
+        self.assertEqual(self.patch(self.stall1, ask_rating=True).data['position'], 'Stall 1')
+        self.assertTrue(self.patch(self.stall1, position='Stall 9').data['ask_rating'])
+
+    def test_replacement_inherits_steps_and_release_resets_them(self, issue_mail, rating_mail):
+        new = Placard.objects.create(short_code='CP-DDDD')
+        self.claim(new, replaces=str(self.stall1.id))
+        new.refresh_from_db()
+        self.assertEqual((new.position, new.ask_rating, new.ask_issues), ('Stall 1', False, True))
+        api(make_staff()).post(f'/api/admin/placards/{new.id}/release/')
+        new.refresh_from_db()
+        self.assertEqual((new.position, new.ask_rating, new.ask_issues), ('', True, True))
+
+    def test_a_survey_is_never_empty(self, issue_mail, rating_mail):
+        Question.objects.filter(id=self.issues_q.id).update(active=False)
+        self.assertEqual(self.steps(self.scan(self.stall1)), ['rating'])
+
+    def test_preview_shows_what_the_placard_opens(self, issue_mail, rating_mail):
+        client, url = api(self.user, CLEANPULSE), f'/api/dashboard/locations/{self.location.id}/preview/'
+        self.assertEqual(self.steps(client.post(url).data['token']), ['rating', 'issues'])
+        token = client.post(url, {'placard_id': str(self.stall1.id)}, format='json').data['token']
+        self.assertEqual(self.steps(token), ['issues'])
+        APIClient().post(f'/api/survey/{token}/response/', {'responses': [
+            {'question_id': str(self.issues_q.id), 'issue_ids': [str(self.soap.id)]}]}, format='json')
+        self.assertTrue(SurveyResponse.objects.get().is_test)
+        self.assertFalse(Alert.objects.exists())
+        elsewhere = Placard.objects.create(short_code='CP-DDDD')
+        self.assertEqual(client.post(url, {'placard_id': str(elsewhere.id)}, format='json').status_code, 404)
+
+    # Alerts
+
+    def test_stalls_combine_on_one_alert(self, issue_mail, rating_mail):
+        for placard in (self.stall1, self.stall3, self.stall1, self.room):
+            self.send(placard, [self.paper])
+        alert = Alert.objects.get()
+        self.assertEqual((alert.report_count, alert.positions), (4, ['Stall 1', 'Stall 3']))
+        issue_mail.assert_called_once_with([str(alert.id)])
+
+    def test_nothing_picked_at_a_stall_alerts_nobody(self, issue_mail, rating_mail):
+        self.send(self.stall1, [])
+        self.assertFalse(Alert.objects.exists())
+
+    def test_low_ratings_share_one_open_alert_until_done(self, issue_mail, rating_mail):
+        self.send(self.room, rating=2)
+        self.send(self.room, rating=1)
+        self.send(self.room, rating=2)
+        alert = Alert.objects.get()
+        self.assertEqual((alert.kind, alert.report_count, alert.rating), ('low_rating', 3, 1))
+        rating_mail.assert_called_once_with(str(alert.id))
+        api(self.user, CLEANPULSE).post(f'/api/dashboard/locations/{self.location.id}/resolve-alerts/')
+        self.send(self.room, rating=1)
+        self.assertEqual((Alert.objects.count(), rating_mail.call_count), (2, 2))
+
+    def test_one_visit_sends_one_email(self, issue_mail, rating_mail):
+        self.send(self.room, [self.soap], rating=1)
+        self.assertEqual({str(i) for i in Alert.objects.values_list('id', flat=True)}, set(issue_mail.call_args.args[0]))
+        self.assertEqual(Alert.objects.count(), 2)
+        issue_mail.assert_called_once()
+        rating_mail.assert_not_called()
+
+    def test_today_lists_stalls_and_unsent_comments(self, issue_mail, rating_mail):
+        self.send(self.room, rating=5, comment='Before anything was wrong')
+        self.send(self.room, [self.paper], rating=1, comment='First')
+        self.send(self.stall3, [self.paper], comment='Second')
+        row = api(self.user, CLEANPULSE).get('/api/dashboard/status/').data['locations'][0]
+        paper = next(a for a in row['open_alerts'] if a['kind'] == 'issue')
+        self.assertEqual((paper['positions'], paper['report_count']), (['Stall 3'], 2))
+        self.assertEqual([(c['comment'], c['position']) for c in row['comments']], [('Second', 'Stall 3'), ('First', '')])
+
+    # Hashes
+
+    def test_ip_and_device_are_stored_only_as_keyed_hashes(self, issue_mail, rating_mail):
+        self.send(self.stall1, [], device_hash='abc123')
+        self.send(self.stall1, [], device_hash='abc123')
+        self.send(self.stall1, [], device_hash='other', ip='203.0.113.10')
+        a, b, c = SurveyResponse.objects.order_by('created_at')
+        self.assertEqual((a.ip_hash, a.device_hash), (b.ip_hash, b.device_hash))
+        self.assertNotEqual(a.ip_hash, c.ip_hash)
+        self.assertNotEqual(a.device_hash, c.device_hash)
+        self.assertEqual({len(a.ip_hash), len(a.device_hash)}, {64})
+        self.assertEqual(a.user_agent, '')
+
+
+class CleanpulseAlertEmailTests(TestCase):
+
+    def setUp(self):
+        self.org = make_org(cleanpulse=trial(), taprate=trial())
+        make_user(self.org)
+
+    def alert(self, product=CLEANPULSE, position='Stall 2', name="<b>Men's</b>", comment='', kind='low_rating', response=None, **fields):
+        location = Location.objects.create(organization=self.org, product=product, name=name)
+        response = response or SurveyResponse.objects.create(location=location, position=position, comment=comment, **fields)
+        return Alert.objects.create(survey_response=response, location=location, kind=kind, rating=1,
+                                    issue_label='Out of soap' if kind == 'issue' else '')
+
+    def sent(self, task, arg):
+        with mock.patch.object(tasks, '_send_email', return_value=True) as send:
+            task(arg)
+        send.assert_called_once()
+        return send.call_args.kwargs
+
+    def test_low_rating_email_names_the_stall_and_escapes_everything_typed(self):
+        evil = '<img src=x>'
+        msg = self.sent(tasks.send_alert, str(self.alert(
+            comment=evil, recovery_triggered=True, recovery_comment=evil, recovery_email='"<i>"@example.com').id))
+        self.assertEqual(msg['subject'], "Low rating alert — <b>Men's</b>, Stall 2 (1/5)")
+        for raw in (evil, '<b>Men', '<i>'):
+            self.assertNotIn(raw, msg['html_body'])
+        self.assertIn('until you mark it done', msg['text_body'])
+
+    def test_taprate_low_rating_email_has_no_repeat_note(self):
+        msg = self.sent(tasks.send_alert, str(self.alert(product=TAPRATE, position='', name='Desk').id))
+        self.assertEqual(msg['subject'], 'Low rating alert — Desk (1/5)')
+        self.assertNotIn('mark it done', msg['text_body'] + msg['html_body'])
+
+    def test_issue_email_has_stall_rating_and_the_visits_comment(self):
+        session = uuid.uuid4()
+        low = self.alert(name='Room', comment='No soap at all', session_id=session)
+        answer = SurveyResponse.objects.create(location=low.location, position='Stall 2', session_id=session)
+        issue = self.alert(name='Room', kind='issue', response=answer)
+        msg = self.sent(tasks.send_issue_alerts, [str(issue.id), str(low.id)])
+        self.assertEqual(msg['subject'], 'Issue reported — Room, Stall 2: Out of soap')
+        for body in (msg['text_body'], msg['html_body']):
+            self.assertIn('No soap at all', body)
+            self.assertIn('They also rated it', body)
+            self.assertIn('other stalls', body)
+            self.assertIn('until you mark it done', body)
+        self.assertEqual(set(Alert.objects.values_list('status', flat=True)), {'owner_notified'})
+
+
+@mock.patch('survey.tasks.send_alert.delay')
+@mock.patch('survey.tasks.send_issue_alerts.delay')
+class TapRateAlertsUnchangedTests(IssueQuestionFixture, TestCase):
+
+    def test_every_low_rating_still_emails(self, issue_mail, rating_mail):
+        self.submit([self.soap.id], rating=1)
+        self.submit([], rating=2)
+        self.assertEqual(Alert.objects.filter(kind='low_rating').count(), 2)
+        self.assertEqual((rating_mail.call_count, issue_mail.call_count), (2, 1))
 
 
 # ── Cleanpulse dashboard endpoints ───────────────────────────────────────────

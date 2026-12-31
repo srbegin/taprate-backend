@@ -263,7 +263,11 @@ class SurveyPublicSerializer(serializers.ModelSerializer):
         ]
 
     def get_questions(self, obj):
-        questions = obj.questions.filter(active=True).prefetch_related('options')
+        questions = list(obj.questions.filter(active=True).prefetch_related('options'))
+        placard = self.context.get('placard')
+        if placard:
+            # Never an empty survey: if its only steps are gone from this survey, ask everything.
+            questions = [q for q in questions if placard.asks(q)] or questions
         return QuestionPublicSerializer(questions, many=True).data
 
     def get_location_name(self, obj):
@@ -298,6 +302,7 @@ class SurveyResponseSubmitSerializer(serializers.Serializer):
     comment          = serializers.CharField(required=False, allow_blank=True, default='')
     email            = serializers.EmailField(required=False, allow_blank=True, default='')
     marketing_opt_in = serializers.BooleanField(required=False, default=False)
+    device_hash      = serializers.CharField(required=False, allow_blank=True, default='')
     # Recovery flow fields — only populated when the recovery step is shown
     recovery_comment = serializers.CharField(required=False, allow_blank=True, default='')
     recovery_email   = serializers.EmailField(required=False, allow_blank=True, default='')

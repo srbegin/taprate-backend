@@ -8,10 +8,12 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from django.shortcuts import get_object_or_404
 from django.core.cache import cache
-from django.db.models import F
+from django.db import transaction
 from django.utils import timezone
+from django.utils.crypto import salted_hmac
 
 from ..models import Location, Question, SurveyResponse, Alert, IncentiveWin, ResponseIssue, Placard
+from ..products import CLEANPULSE
 from ..serializers import SurveyPublicSerializer, SurveyResponseSubmitSerializer
 
 # Session token TTL in seconds (30 minutes)
@@ -53,36 +55,74 @@ def _resolve_session(session_token):
         return None, None
 
 
+def _session_placard(session_data):
+    return Placard.objects.filter(id=session_data.get('placard_id')).first()
+
+
+def _hashed(kind, value):
+    """Keyed one-way hash: matches repeat reports from one phone without storing the value."""
+    return salted_hmac(f'survey-{kind}', value, algorithm='sha256').hexdigest() if value else ''
+
+
+def _submitter_ip(request):
+    # Phones post straight to Fly, which sets this header itself; X-Forwarded-For can be made up.
+    from .tag_views import _get_client_ip
+    return request.META.get('HTTP_FLY_CLIENT_IP') or _get_client_ip(request)
+
+
+def _report(location, survey_response, rating=None, **match):
+    """
+    Raise an alert, or add this report to the open one for the same location and
+    `match`. Returns the alert only when it is new (= email it).
+    Call with the location locked, so two reports at once can't both be new.
+    """
+    now      = timezone.now()
+    position = survey_response.position
+    alert = (
+        Alert.objects.filter(location=location, status__in=Alert.OPEN_STATUSES, **match)
+        .order_by('created_at').first()
+    )
+    if not alert:
+        option = match.get('issue_option')
+        return Alert.objects.create(
+            survey_response=survey_response, location=location, rating=rating,
+            issue_label=option.label if option else '',
+            positions=[position] if position else [], last_reported_at=now, **match,
+        )
+    alert.report_count    += 1
+    alert.last_reported_at = now
+    if rating is not None:
+        alert.rating = min(rating, alert.rating or rating)
+    if position and position not in alert.positions:
+        alert.positions = [*alert.positions, position]
+    alert.save(update_fields=['report_count', 'last_reported_at', 'rating', 'positions'])
+    return None
+
+
+def _lock_location(location):
+    # no_key: don't hold up other responses being saved for this location
+    Location.objects.select_for_update(no_key=True).get(pk=location.pk)
+
+
+@transaction.atomic
+def _record_low_rating(location, survey_response, rating):
+    """Cleanpulse: at most one open low-rating alert per location. Returns it if new."""
+    _lock_location(location)
+    return _report(location, survey_response, rating, kind='low_rating')
+
+
+@transaction.atomic
 def _record_issue_alerts(location, survey_response, options):
     """
     Raise issue alerts for the selected alerting options. At most one open
     alert exists per location + issue: a repeat report bumps its count instead
     of alerting again. Returns the newly created alerts (to email).
     """
-    now = timezone.now()
-    created = []
-    for option in options:
-        open_alert = (
-            Alert.objects
-            .filter(location=location, kind='issue', issue_option=option,
-                    status__in=Alert.OPEN_STATUSES)
-            .order_by('created_at')
-            .first()
-        )
-        if open_alert:
-            Alert.objects.filter(pk=open_alert.pk).update(
-                report_count=F('report_count') + 1, last_reported_at=now,
-            )
-        else:
-            created.append(Alert.objects.create(
-                survey_response=survey_response,
-                location=location,
-                kind='issue',
-                issue_option=option,
-                issue_label=option.label,
-                last_reported_at=now,
-            ))
-    return created
+    if not options:
+        return []
+    _lock_location(location)
+    alerts = [_report(location, survey_response, kind='issue', issue_option=o) for o in options]
+    return [a for a in alerts if a]
 
 
 class PublicSurveyDetailView(APIView):
@@ -90,7 +130,7 @@ class PublicSurveyDetailView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, session_token):
-        location, _ = _resolve_session(session_token)
+        location, session_data = _resolve_session(session_token)
         if location is None:
             return Response(
                 {'detail': 'Survey session has expired or is invalid. Please tap again.'},
@@ -104,13 +144,16 @@ class PublicSurveyDetailView(APIView):
                 'survey': None,
             })
 
+        placard = _session_placard(session_data)
         serializer = SurveyPublicSerializer(
             location.survey,
-            context={'request': request, 'location': location},
+            context={'request': request, 'location': location, 'placard': placard},
         )
         return Response({
             'location_id':   str(location.id),
             'location_name': location.name,
+            'placard_id':    str(placard.id) if placard else None,
+            'position':      placard.position if placard else '',
             'survey':        serializer.data,
         })
 
@@ -164,6 +207,7 @@ class SurveyResponseView(APIView):
 
         # ── Validate each answer against its (active) question ─────────────
         # Done before consuming the token so a bad payload doesn't burn it.
+        # The placard's steps aren't rechecked: they may have changed since it loaded.
         valid_questions = {
             str(q.id): q
             for q in survey.questions.filter(active=True).prefetch_related('options')
@@ -239,10 +283,13 @@ class SurveyResponseView(APIView):
 
         # ── Create responses ───────────────────────────────────────────────
         session_id        = uuid.uuid4()
-        placard           = Placard.objects.filter(id=session_data.get('placard_id')).first()
+        placard           = _session_placard(session_data)
+        ip_hash           = _hashed('ip', _submitter_ip(request))
+        device_hash       = _hashed('device', validated.get('device_hash', ''))
         via               = session_data.get('via') or ''
         created_responses = []
         new_issue_alerts  = []
+        low_ratings       = []      # Cleanpulse: (rating, response)
 
         for question, rating, picked_options in answers:
             is_first = not created_responses
@@ -257,6 +304,8 @@ class SurveyResponseView(APIView):
                 position=placard.position if placard else '',
                 rating=rating,
                 is_test=is_test,
+                ip_hash=ip_hash,
+                device_hash=device_hash,
                 # Standard feedback fields — only on first response
                 comment=comment if is_first else '',
                 email=email if is_first else '',
@@ -282,6 +331,10 @@ class SurveyResponseView(APIView):
 
             # ── Low-rating alerts — skipped for test responses ────────────
             elif not is_test and rating <= survey.alert_threshold:
+                if location.product == CLEANPULSE:
+                    low_ratings.append((rating, response_obj))
+                    continue
+                # TapRate: one email per low rating — it can carry the customer's contact details
                 alert = Alert.objects.create(
                     survey_response=response_obj,
                     location=location,
@@ -289,6 +342,16 @@ class SurveyResponseView(APIView):
                 )
                 from ..tasks import send_alert
                 send_alert.delay(str(alert.id))
+
+        # ── Cleanpulse: one open low-rating alert per restroom, one email per visit ──
+        if low_ratings:
+            rating, response_obj = min(low_ratings, key=lambda low: low[0])
+            low_alert = _record_low_rating(location, response_obj, rating)
+            if low_alert and new_issue_alerts:
+                new_issue_alerts.append(low_alert)
+            elif low_alert:
+                from ..tasks import send_alert
+                send_alert.delay(str(low_alert.id))
 
         if new_issue_alerts:
             from ..tasks import send_issue_alerts
