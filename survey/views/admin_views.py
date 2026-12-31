@@ -226,6 +226,7 @@ class AdminOrgDetailView(APIView):
                 'locations': org.locations.count(),
                 'users':     org.members.count(),
                 'tags':      _tags_of(org).count(),
+                'placards':  Placard.objects.filter(IN_SERVICE, organization=org).count(),
                 'responses': SurveyResponse.objects.filter(
                                  location__organization=org
                              ).count(),

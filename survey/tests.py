@@ -896,6 +896,21 @@ class StaffHardwareListTests(TestCase):
         APIClient().post(f'/api/placards/{self.stock.id}/tap/')
         self.assertEqual(self.codes('paired=yes&tapped=no'), ['CP-AAAA'])
 
+    def test_filter_by_business(self):
+        other = make_org(name='Other', cleanpulse=trial())
+        self.assertEqual(self.codes(f'org={self.org.id}'), ['CP-AAAA'])
+        self.assertEqual(self.codes(f'org={self.org.id}&paired=no'), [])
+        self.assertEqual(self.codes(f'org={other.id}'), [])
+        self.assertEqual(api(self.staff).get(f'/api/admin/placards/{self.claimed.id}/').data['org_id'], str(self.org.id))
+        self.assertEqual(api(self.staff).get(f'/api/admin/orgs/{self.org.id}/').data['stats']['placards'], 1)
+        # Retired: still listed for the business, not counted as one it has
+        api(self.staff).post(f'/api/admin/placards/{self.claimed.id}/retire/')
+        self.assertEqual(self.codes(f'org={self.org.id}'), ['CP-AAAA'])
+        self.assertEqual(api(self.staff).get(f'/api/admin/orgs/{self.org.id}/').data['stats']['placards'], 0)
+        # Released: off the business's list
+        api(self.staff).post(f'/api/admin/placards/{self.claimed.id}/release/')
+        self.assertEqual(self.codes(f'org={self.org.id}'), [])
+
     def test_org_page_shows_the_placards_location(self):
         base = f'/api/admin/orgs/{self.org.id}/'
         tags = api(self.staff).get(base + 'tags/').data['items']

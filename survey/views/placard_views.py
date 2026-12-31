@@ -101,6 +101,7 @@ def _admin(placard):
         'problem_at':    placard.problem_at,
         'replacement_sent_at': placard.replacement_sent_at,
         'replaced_by':   placard.replaced_by.short_code if placard.replaced_by else None,
+        'org_id':        str(placard.organization_id) if placard.organization_id else None,
         'org_name':      placard.organization.name if placard.organization else None,
         'location_name': placard.location.name if placard.location else None,
         'claimed_at':    placard.claimed_at,
@@ -529,7 +530,7 @@ class AdminPlacardBatchExportView(APIView):
 
 class AdminPlacardListView(APIView):
     """
-    GET admin/placards/?batch=<id>&paired=yes|no&tapped=yes|no&claimed=yes|no&retired=yes|no
+    GET admin/placards/?org=<id>&batch=<id>&paired=yes|no&tapped=yes|no&claimed=yes|no&retired=yes|no
     The filters are independent: a placard at a business is still paired.
     ?replacement=needed → only those waiting for staff to send a new one, with the owner's email.
     """
@@ -548,6 +549,8 @@ class AdminPlacardListView(APIView):
             ]))
         if request.query_params.get('batch'):
             qs = qs.filter(batch_id=request.query_params['batch'])
+        if request.query_params.get('org'):
+            qs = qs.filter(organization_id=request.query_params['org'])
         for param, field in self.FILTERS.items():
             value = request.query_params.get(param)
             if value in ('yes', 'no'):
