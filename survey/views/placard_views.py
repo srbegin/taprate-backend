@@ -4,6 +4,7 @@ Placards — the physical signs a business claims (see models.Placard).
 Public:
   GET  placards/<id>/              status for the /p and /t entry pages
   POST placards/<id>/session/      mint a survey session (customer scan/tap)
+  POST placards/<id>/tap/          note an NFC tap that starts no session
 Business (signed in):
   GET  placards/code/<code>/       look up a placard by its printed short code
   POST placards/<id>/claim/        attach to a location (existing or new)
@@ -32,6 +33,7 @@ from rest_framework.views import APIView
 
 from ..defaults import default_survey_for
 from ..models import Location, NfcTag, Placard, PlacardBatch
+from ..pairing import PairingConflict, pair, record_nfc_tap, tag_problem, unpair
 from ..permissions import HasActiveAccess
 from ..products import CLEANPULSE, PRODUCTS, get_brand, get_product
 from ..utils.responses import list_response
@@ -39,7 +41,7 @@ from .billing_views import _sync_overage_quantity
 from .tag_views import RATE_LIMIT_WINDOW, SESSION_TTL, _get_client_ip
 
 MAX_BATCH_SIZE    = 500
-PAIRING_TTL       = 60 * 10          # a pending pairing waits 10 minutes for its other half
+PAIRING_TTL       = 60 * 10          # a tapped tag waits 10 minutes for its placard
 CODE_LOOKUP_LIMIT = 20               # short-code lookups per user per minute
 
 
@@ -57,6 +59,16 @@ def _public(placard):
     }
 
 
+def _tag_type(placard):
+    """
+    'seritag' = paired pre-encoded tag · 'inline' = chip encoded with the placard's own
+    URL, only known once it has been tapped · '' = neither seen.
+    """
+    if hasattr(placard, 'nfc_tag'):
+        return 'seritag'
+    return 'inline' if placard.last_nfc_at else ''
+
+
 def _admin(placard):
     tag = getattr(placard, 'nfc_tag', None)
     return {
@@ -64,6 +76,8 @@ def _admin(placard):
         'url':           placard_url(placard),
         'batch_id':      str(placard.batch_id) if placard.batch_id else None,
         'nfc_tag_id':    str(tag.id) if tag else None,
+        'tag_type':      _tag_type(placard),
+        'last_nfc_at':   placard.last_nfc_at,
         'org_name':      placard.organization.name if placard.organization else None,
         'location_name': placard.location.name if placard.location else None,
         'claimed_at':    placard.claimed_at,
@@ -90,6 +104,10 @@ class PlacardSessionView(APIView):
 
     def post(self, request, pk):
         placard  = get_object_or_404(Placard.objects.select_related('location__survey'), id=pk)
+        via      = 'nfc' if request.data.get('via') == 'nfc' else 'qr'
+        if via == 'nfc':
+            record_nfc_tap(placard.id)
+
         location = placard.location
         if not location or not location.active:
             return Response({'detail': 'This placard has not been set up yet.'}, status=status.HTTP_404_NOT_FOUND)
@@ -105,7 +123,6 @@ class PlacardSessionView(APIView):
                 )
             cache.set(rate_key, 1, RATE_LIMIT_WINDOW)
 
-        via = request.data.get('via') if request.data.get('via') in ('qr', 'nfc') else 'qr'
         token = str(uuid.uuid4())
         cache.set(f'survey_session:{token}', json.dumps({
             'location_id': str(location.id),
@@ -115,6 +132,18 @@ class PlacardSessionView(APIView):
             'via':         via,
         }), SESSION_TTL)
         return Response({'token': token}, status=status.HTTP_201_CREATED)
+
+
+class PlacardTapView(APIView):
+    """
+    POST /api/placards/<id>/tap/ — an NFC tap that doesn't start a survey (not
+    assigned yet, or staff checking it). Session mints record their own taps.
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk):
+        record_nfc_tap(get_object_or_404(Placard, id=pk).id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 # ── Business ──────────────────────────────────────────────────────────────────
@@ -207,13 +236,19 @@ class BusinessPlacardListView(APIView):
             {
                 'id':         str(p.id),
                 'short_code': p.short_code,
-                'has_nfc':    hasattr(p, 'nfc_tag'),
+                'has_nfc':    bool(_tag_type(p)),
                 'location':   {'id': str(p.location.id), 'name': p.location.name} if p.location else None,
                 'claimed_at': p.claimed_at,
             }
             for p in placards
         ]
         return Response(list_response(data))
+
+
+def _csv_text(value):
+    """Business-entered text for a CSV; the quote stops spreadsheets running it as a formula."""
+    value = value or ''
+    return f"'{value}" if value[:1] in ('=', '+', '-', '@', '\t', '\r') else value
 
 
 # ── Staff: batches ────────────────────────────────────────────────────────────
@@ -233,6 +268,7 @@ class AdminPlacardBatchListView(APIView):
                 'note':       batch.note,
                 'created_at': batch.created_at,
                 'paired':     placards.filter(nfc_tag__isnull=False).count(),
+                'tapped':     placards.filter(last_nfc_at__isnull=False).count(),
                 'claimed':    placards.filter(location__isnull=False).count(),
             })
         return Response(list_response(data))
@@ -269,13 +305,14 @@ class AdminPlacardBatchExportView(APIView):
                                                 generates each QR from column A and prints column B
                                                 beside it; nfc_url (QR URL + ?via=nfc) is what the
                                                 chip gets encoded with in-house.
+    GET admin/placard-batches/<id>/audit.csv  — tag and last tap per placard, for checking stock
     GET admin/placard-batches/<id>/qr.zip     — one QR SVG per placard, named by short code
     """
     permission_classes = [IsAdminUser]
 
     def get(self, request, pk, fmt):
         batch    = get_object_or_404(PlacardBatch, id=pk)
-        placards = list(batch.placards.order_by('short_code'))
+        placards = list(batch.placards.select_related('nfc_tag', 'organization', 'location').order_by('short_code'))
         stamp    = batch.created_at.strftime('%Y%m%d')
 
         if fmt == 'csv':
@@ -287,6 +324,21 @@ class AdminPlacardBatchExportView(APIView):
                 writer.writerow([url, p.short_code, f'{url}?via=nfc'])
             response = HttpResponse(buf.getvalue(), content_type='text/csv')
             response['Content-Disposition'] = f'attachment; filename="placards-{stamp}-{batch.product}.csv"'
+            return response
+
+        if fmt == 'audit':
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(['short_code', 'tag_type', 'nfc_tag_id', 'last_nfc_at', 'business', 'location'])
+            for p in placards:
+                row = _admin(p)
+                writer.writerow([
+                    row['short_code'], row['tag_type'] or 'none', row['nfc_tag_id'] or '',
+                    p.last_nfc_at.isoformat(timespec='seconds') if p.last_nfc_at else '',
+                    _csv_text(row['org_name']), _csv_text(row['location_name']),
+                ])
+            response = HttpResponse(buf.getvalue(), content_type='text/csv')
+            response['Content-Disposition'] = f'attachment; filename="placard-audit-{stamp}-{batch.product}.csv"'
             return response
 
         buf = io.BytesIO()
@@ -305,21 +357,31 @@ class AdminPlacardBatchExportView(APIView):
 # ── Staff: placards ───────────────────────────────────────────────────────────
 
 class AdminPlacardListView(APIView):
-    """GET admin/placards/?batch=<id>&status=unpaired|paired|claimed"""
+    """
+    GET admin/placards/?batch=<id>&paired=yes|no&tapped=yes|no&claimed=yes|no
+    The filters are independent: a placard at a business is still paired.
+    """
+    FILTERS = {'paired': 'nfc_tag', 'tapped': 'last_nfc_at', 'claimed': 'location'}
+
     permission_classes = [IsAdminUser]
 
     def get(self, request):
         qs = Placard.objects.select_related('organization', 'location', 'nfc_tag')
         if request.query_params.get('batch'):
             qs = qs.filter(batch_id=request.query_params['batch'])
-        status_filter = request.query_params.get('status')
-        if status_filter == 'unpaired':
-            qs = qs.filter(nfc_tag__isnull=True)
-        elif status_filter == 'paired':
-            qs = qs.filter(nfc_tag__isnull=False, location__isnull=True)
-        elif status_filter == 'claimed':
-            qs = qs.filter(location__isnull=False)
+        for param, field in self.FILTERS.items():
+            value = request.query_params.get(param)
+            if value in ('yes', 'no'):
+                qs = qs.filter(**{f'{field}__isnull': value == 'no'})
         return Response(list_response([_admin(p) for p in qs[:1000]]))
+
+
+class AdminPlacardDetailView(APIView):
+    """GET admin/placards/<id>/ — what staff see after tapping a placard to check it."""
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, pk):
+        return Response(_admin(get_object_or_404(Placard, id=pk)))
 
 
 class AdminPlacardActionView(APIView):
@@ -329,25 +391,28 @@ class AdminPlacardActionView(APIView):
     def post(self, request, pk, action):
         placard = get_object_or_404(Placard, id=pk)
         if action == 'unpair':
-            NfcTag.objects.filter(placard=placard).update(placard=None, organization=None, claimed_at=None)
+            unpair(placard, request.user)
         else:   # release: back to unclaimed stock (pairing kept)
             placard.organization = None
             placard.location     = None
             placard.claimed_at   = None
             placard.save(update_fields=['organization', 'location', 'claimed_at'])
             NfcTag.objects.filter(placard=placard).update(organization=None, claimed_at=None)
-        placard.refresh_from_db()
-        return Response(_admin(placard))
+        return Response(_admin(Placard.objects.get(id=pk)))
 
 
 # ── Staff: pairing ────────────────────────────────────────────────────────────
 
 class AdminPairingView(APIView):
     """
-    Pair a placard with an NFC tag from a phone, in either order:
-      POST { "placard_id": … } or { "tag_id": … }
-    The first half waits (per staff user, 10 min); the second completes it.
-      GET → what's waiting · DELETE → cancel
+    Pair a pre-encoded NFC tag with a placard, always starting from the tag:
+      POST { tag_id }                      tag tapped: hold it (per staff user, 10 min)
+      POST { placard_id }                  placard scanned: pair it with the held tag. With no
+                                           held tag, only reports the placard — nothing is held.
+      POST { tag_id, code | placard_id }   pair in one step
+    Add "repair": true to replace existing links; without it a conflict is a 409
+    carrying can_repair, the placard, and the tag that was going to be paired.
+      GET → held tag · DELETE → cancel
     """
     permission_classes = [IsAdminUser]
 
@@ -362,56 +427,44 @@ class AdminPairingView(APIView):
         return Response({'waiting': None})
 
     def post(self, request):
-        placard_id = request.data.get('placard_id')
         tag_id     = request.data.get('tag_id')
-        if bool(placard_id) == bool(tag_id):
-            return Response({'detail': 'Send placard_id or tag_id.'}, status=status.HTTP_400_BAD_REQUEST)
+        placard_id = request.data.get('placard_id')
+        code       = (request.data.get('code') or '').strip()
+        repair     = request.data.get('repair') is True
 
-        placard = tag = None
+        placard = None
         if placard_id:
             placard = get_object_or_404(Placard, id=placard_id)
-            if hasattr(placard, 'nfc_tag'):
-                return Response({'detail': f'{placard.short_code} is already paired.', 'placard': _admin(placard)},
-                                status=status.HTTP_409_CONFLICT)
-        else:
-            tag = get_object_or_404(NfcTag, id=tag_id)
-            error = self._tag_problem(tag)
+        elif code:
+            placard = Placard.objects.filter(short_code=Placard.normalize_code(code)).first()
+            if not placard:
+                return Response({'detail': f'No decal has the code {Placard.normalize_code(code)}.'},
+                                status=status.HTTP_404_NOT_FOUND)
+        elif not tag_id:
+            return Response({'detail': 'Send tag_id or placard_id.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Tag only: hold it until its placard is scanned
+        if not placard:
+            tag   = get_object_or_404(NfcTag.objects.select_related('placard'), id=tag_id)
+            error = tag_problem(tag)
             if error:
                 return Response({'detail': error}, status=status.HTTP_409_CONFLICT)
+            cache.set(self._key(request), {'tag_id': str(tag.id)}, PAIRING_TTL)
+            return Response({'status': 'waiting', 'tag_id': str(tag.id)})
 
-        waiting = cache.get(self._key(request)) or {}
-        if placard and waiting.get('tag_id'):
-            tag = NfcTag.objects.filter(id=waiting['tag_id']).first()
-        elif tag and waiting.get('placard_id'):
-            placard = Placard.objects.filter(id=waiting['placard_id']).first()
+        if not tag_id:
+            tag_id = (cache.get(self._key(request)) or {}).get('tag_id')
+            if not tag_id:
+                return Response({'status': 'already_paired' if hasattr(placard, 'nfc_tag') else 'no_tag',
+                                 'placard': _admin(placard)})
 
-        if placard and tag and not self._tag_problem(tag) and not hasattr(placard, 'nfc_tag'):
-            if tag.product and tag.product != placard.product:
-                return Response({'detail': 'This tag is allocated to the other product.'},
-                                status=status.HTTP_409_CONFLICT)
-            tag.placard      = placard
-            tag.product      = placard.product
-            tag.organization = placard.organization
-            tag.claimed_at   = timezone.now() if placard.is_claimed else None
-            tag.save(update_fields=['placard', 'product', 'organization', 'claimed_at'])
-            cache.delete(self._key(request))
-            placard.refresh_from_db()
-            return Response({'status': 'paired', 'placard': _admin(placard), 'tag_id': str(tag.id)})
-
-        # First half — wait for the other one
-        if placard:
-            pending = {'placard_id': str(placard.id), 'short_code': placard.short_code}
-            waiting_for = 'tag'
-        else:
-            pending = {'tag_id': str(tag.id)}
-            waiting_for = 'placard'
-        cache.set(self._key(request), pending, PAIRING_TTL)
-        return Response({'status': 'waiting', 'waiting_for': waiting_for, **pending})
-
-    @staticmethod
-    def _tag_problem(tag):
-        if tag.placard_id:
-            return 'This tag is already paired with a placard.'
-        if tag.location_id:
-            return 'This tag is claimed directly to a location — release it first.'
-        return None
+        tag = get_object_or_404(NfcTag, id=tag_id)
+        try:
+            pair(tag.id, placard.id, request.user, repair=repair)
+        except PairingConflict as e:
+            return Response({'detail': e.detail, 'can_repair': e.can_repair,
+                             'placard': _admin(placard), 'tag_id': str(tag.id)},
+                            status=status.HTTP_409_CONFLICT)
+        cache.delete(self._key(request))
+        placard = Placard.objects.get(id=placard.id)
+        return Response({'status': 'paired', 'placard': _admin(placard), 'tag_id': str(tag.id)})

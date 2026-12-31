@@ -11,7 +11,7 @@ from django.core.cache import cache
 from django.db.models import F
 from django.utils import timezone
 
-from ..models import Location, Question, SurveyResponse, Alert, IncentiveWin, ResponseIssue
+from ..models import Location, Question, SurveyResponse, Alert, IncentiveWin, ResponseIssue, Placard
 from ..serializers import SurveyPublicSerializer, SurveyResponseSubmitSerializer
 
 # Session token TTL in seconds (30 minutes)
@@ -202,7 +202,7 @@ class SurveyResponseView(APIView):
         is_preview = session_data.get('source') == 'preview'
         # 'preview' is set by LocationPreviewView (dashboard).
         # QR scans set source='qr' — not a test response.
-        # NFC taps have no source field — not a test response.
+        # NFC taps set source='nfc' — not a test response.
         is_test    = is_preview or location.organization.test_mode
 
         validated        = serializer.validated_data
@@ -239,6 +239,8 @@ class SurveyResponseView(APIView):
 
         # ── Create responses ───────────────────────────────────────────────
         session_id        = uuid.uuid4()
+        placard           = Placard.objects.filter(id=session_data.get('placard_id')).first()
+        via               = session_data.get('via') or ''
         created_responses = []
         new_issue_alerts  = []
 
@@ -250,6 +252,8 @@ class SurveyResponseView(APIView):
                 location=location,
                 survey=survey,
                 question=question,
+                placard=placard,
+                via=via,
                 rating=rating,
                 is_test=is_test,
                 # Standard feedback fields — only on first response
@@ -340,6 +344,7 @@ class QrSessionView(APIView):
             'location_id': str(location_id),
             'tag_id':      None,
             'source':      'qr',
+            'via':         'qr',
         })
         cache.set(f'survey_session:{token}', session_data, SESSION_TTL)
         return Response({'token': token}, status=status.HTTP_201_CREATED)

@@ -10,11 +10,26 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ..models import Location, NfcTag, Organization, Placard, SurveyResponse
+from ..products import TAPRATE
+from ..utils.responses import list_response
 
 # A tag is claimed if it links to a location directly or via its claimed placard.
 TAG_CLAIMED = Q(location__isnull=False) | Q(placard__location__isnull=False)
-from ..products import TAPRATE
-from ..utils.responses import list_response
+# Tags that may be linked straight to a location: TapRate or unallocated, not on a placard.
+TAG_ASSIGNABLE = Q(organization__isnull=True, location__isnull=True, placard__isnull=True, product__in=['', TAPRATE])
+
+
+def _tags_of(org):
+    """An org's tags. A paired tag belongs to whoever its placard belongs to."""
+    return NfcTag.objects.filter(
+        Q(placard__organization=org) | Q(placard__isnull=True, organization=org)
+    )
+
+
+def _tag_owner(tag):
+    """(organization, location) of a tag — its placard's when paired."""
+    source = tag.placard or tag
+    return source.organization, source.location
 
 User = get_user_model()
 
@@ -101,26 +116,28 @@ class AdminTagListView(APIView):
     def get(self, request):
         tags = (
             NfcTag.objects
-            .select_related('organization', 'location', 'placard__location')
+            .select_related('organization', 'location', 'placard__location', 'placard__organization')
             .order_by('-created_at')
         )
 
-        # Optional filter: ?status=claimed | unclaimed
+        # Optional filter: ?status=claimed | unclaimed | assignable
         status_filter = request.query_params.get('status')
         if status_filter == 'unclaimed':
-            tags = tags.filter(organization__isnull=True)
+            tags = tags.exclude(TAG_CLAIMED)
         elif status_filter == 'claimed':
-            tags = tags.filter(organization__isnull=False)
+            tags = tags.filter(TAG_CLAIMED)
+        elif status_filter == 'assignable':
+            tags = tags.filter(TAG_ASSIGNABLE)
 
         data = []
         for tag in tags:
-            location = tag.placard.location if tag.placard else tag.location
+            org, location = _tag_owner(tag)
             data.append({
                 'id':            str(tag.id),
                 'product':       tag.product or None,
                 'placard_code':  tag.placard.short_code if tag.placard else None,
                 'claimed':       location is not None,
-                'org_name':      tag.organization.name if tag.organization else None,
+                'org_name':      org.name if org else None,
                 'location_name': location.name if location else None,
                 'claimed_at':    tag.claimed_at,
                 'created_at':    tag.created_at,
@@ -170,6 +187,9 @@ class AdminTagDetailView(APIView):
     def post(self, request, tag_id):
         """Release a claimed tag back to fully unclaimed state (no org, no location)."""
         tag = get_object_or_404(NfcTag, id=tag_id)
+        if tag.placard_id:
+            return Response({'detail': 'This tag is on a placard — release or unpair the placard instead.'},
+                            status=status.HTTP_409_CONFLICT)
         tag.organization = None
         tag.location = None
         tag.claimed_at = None
@@ -203,7 +223,7 @@ class AdminOrgDetailView(APIView):
             'stats': {
                 'locations': org.locations.count(),
                 'users':     org.members.count(),
-                'tags':      org.nfc_tags.count(),
+                'tags':      _tags_of(org).count(),
                 'responses': SurveyResponse.objects.filter(
                                  location__organization=org
                              ).count(),
@@ -219,13 +239,16 @@ class AdminOrgLocationsView(APIView):
         locations = (
             Location.objects
             .filter(organization=org)
-            .annotate(has_tag=Exists(NfcTag.objects.filter(location_id=OuterRef('pk'))))
+            .annotate(has_tag=Exists(NfcTag.objects.filter(
+                Q(location_id=OuterRef('pk')) | Q(placard__location_id=OuterRef('pk'))
+            )))
             .order_by('name')
         )
         data = [
             {
                 'id':      str(loc.id),
                 'name':    loc.name,
+                'product': loc.product,
                 'has_tag': loc.has_tag,
             }
             for loc in locations
@@ -240,26 +263,28 @@ class AdminOrgTagsView(APIView):
         """List tags currently owned by this org."""
         org = get_object_or_404(Organization, id=org_id)
         tags = (
-            NfcTag.objects
-            .filter(organization=org)
-            .select_related('location')
-            .order_by('-claimed_at')
+            _tags_of(org)
+            .select_related('organization', 'location', 'placard__location', 'placard__organization')
+            .order_by('placard__short_code', '-claimed_at')
         )
-        data = [
-            {
+        data = []
+        for tag in tags:
+            _, location = _tag_owner(tag)
+            data.append({
                 'id':            str(tag.id),
-                'location_id':   str(tag.location.id) if tag.location else None,
-                'location_name': tag.location.name if tag.location else None,
-                'claimed_at':    tag.claimed_at,
+                'placard_code':  tag.placard.short_code if tag.placard else None,
+                'location_id':   str(location.id) if location else None,
+                'location_name': location.name if location else None,
+                'claimed_at':    tag.placard.claimed_at if tag.placard else tag.claimed_at,
+                'last_nfc_at':   tag.placard.last_nfc_at if tag.placard else None,
                 'created_at':    tag.created_at,
-            }
-            for tag in tags
-        ]
+            })
         return Response(list_response(data))
 
     def post(self, request, org_id):
         """
-        Assign an unowned tag directly to one of this org's locations in one step.
+        Assign an unowned tag directly to one of this org's TapRate locations in one
+        step. Cleanpulse tags report through a placard instead (see pairing.py).
 
         Body: { "tag_id": "<uuid>", "location_id": "<uuid>" }
 
@@ -285,6 +310,12 @@ class AdminOrgTagsView(APIView):
         tag      = get_object_or_404(NfcTag, id=tag_id)
         location = get_object_or_404(Location, id=location_id, organization=org)
 
+        if location.product != TAPRATE or tag.product not in ('', TAPRATE) or tag.placard_id:
+            return Response(
+                {'detail': 'Cleanpulse tags are paired with a placard, not assigned to a location.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
         if tag.organization is not None:
             return Response(
                 {'detail': 'Tag is already assigned to an organization.'},
@@ -299,6 +330,7 @@ class AdminOrgTagsView(APIView):
 
         tag.organization = org
         tag.location     = location
+        tag.product      = location.product
         tag.claimed_at   = timezone.now()
         tag.save()
 

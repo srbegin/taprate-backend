@@ -21,7 +21,7 @@ from rest_framework.test import APIClient
 
 from . import tasks
 from .models import (
-    Alert, ContactSubmission, IssueOption, Location, NfcTag, Organization, Placard, PlacardBatch,
+    Alert, ContactSubmission, IssueOption, Location, NfcTag, Organization, PairingLog, Placard, PlacardBatch,
     Question, ResponseIssue, Subscription, Survey, SurveyResponse, User,
 )
 from .products import CLEANPULSE, TAPRATE
@@ -321,21 +321,31 @@ class NfcTagProductTests(TestCase):
 
     def test_claim_sets_tag_product_and_get_reports_it(self):
         tag = NfcTag.objects.create()
-        loc = Location.objects.create(organization=self.org, name='Restroom', product=CLEANPULSE)
-        res = api(self.user, CLEANPULSE).post(f'/api/tags/{tag.id}/', {'location_id': str(loc.id)}, format='json')
+        loc = Location.objects.create(organization=self.org, name='Desk', product=TAPRATE)
+        res = api(self.user, TAPRATE).post(f'/api/tags/{tag.id}/', {'location_id': str(loc.id)}, format='json')
         self.assertEqual(res.status_code, 200)
         tag.refresh_from_db()
-        self.assertEqual(tag.product, CLEANPULSE)
-        self.assertEqual(APIClient().get(f'/api/tags/{tag.id}/').data['product'], CLEANPULSE)
+        self.assertEqual(tag.product, TAPRATE)
+        self.assertEqual(APIClient().get(f'/api/tags/{tag.id}/').data['product'], TAPRATE)
+
+    def test_cleanpulse_tags_cannot_be_tied_straight_to_a_location(self):
+        tag = NfcTag.objects.create(product=CLEANPULSE)
+        loc = Location.objects.create(organization=self.org, name='Restroom', product=CLEANPULSE)
+        body = {'location_id': str(loc.id), 'tag_id': str(tag.id)}
+        self.assertEqual(api(self.user, CLEANPULSE).post(f'/api/tags/{tag.id}/', body, format='json').status_code, 409)
+        res = api(make_staff()).post(f'/api/admin/orgs/{self.org.id}/tags/', body, format='json')
+        self.assertEqual(res.status_code, 409)
+        tag.refresh_from_db()
+        self.assertIsNone(tag.location)
 
     def test_unclaimed_tag_reports_no_product(self):
         tag = NfcTag.objects.create()
         self.assertIsNone(APIClient().get(f'/api/tags/{tag.id}/').data['product'])
 
     def test_tag_allocated_to_other_product_cannot_be_claimed(self):
-        tag = NfcTag.objects.create(product=TAPRATE)
-        loc = Location.objects.create(organization=self.org, name='Restroom', product=CLEANPULSE)
-        res = api(self.user, CLEANPULSE).post(f'/api/tags/{tag.id}/', {'location_id': str(loc.id)}, format='json')
+        tag = NfcTag.objects.create(product=CLEANPULSE)
+        loc = Location.objects.create(organization=self.org, name='Desk', product=TAPRATE)
+        res = api(self.user, TAPRATE).post(f'/api/tags/{tag.id}/', {'location_id': str(loc.id)}, format='json')
         self.assertEqual(res.status_code, 403)
 
 
@@ -728,36 +738,125 @@ class PlacardPairingTests(TestCase):
     def pair(self, **body):
         return api(self.staff).post('/api/admin/pairing/', body, format='json')
 
-    def test_placard_then_tag(self):
-        self.assertEqual(self.pair(placard_id=str(self.placard.id)).data['waiting_for'], 'tag')
-        res = self.pair(tag_id=str(self.tag.id))
-        self.assertEqual(res.data['status'], 'paired')
-        self.tag.refresh_from_db()
-        self.assertEqual(self.tag.placard, self.placard)
-        self.assertIsNone(api(self.staff).get('/api/admin/pairing/').data['waiting'])
+    def log(self):
+        return list(PairingLog.objects.order_by('created_at').values_list('action', 'short_code', 'tag_uid'))
 
     def test_tag_then_placard(self):
-        self.assertEqual(self.pair(tag_id=str(self.tag.id)).data['waiting_for'], 'placard')
-        self.assertEqual(self.pair(placard_id=str(self.placard.id)).data['status'], 'paired')
+        self.assertEqual(self.pair(tag_id=str(self.tag.id)).data['status'], 'waiting')
+        res = self.pair(placard_id=str(self.placard.id))
+        self.assertEqual((res.data['status'], res.data['placard']['nfc_tag_id'], res.data['placard']['tag_type']),
+                         ('paired', str(self.tag.id), 'seritag'))
+        self.assertIsNone(api(self.staff).get('/api/admin/pairing/').data['waiting'])
+        self.assertEqual(self.log(), [('paired', 'CP-AAAA', self.tag.id)])
 
-    def test_conflicts(self):
-        claimed_tag = NfcTag.objects.create(location=Location.objects.create(
-            organization=make_org(taprate=trial()), name='Desk'))
-        self.assertEqual(self.pair(tag_id=str(claimed_tag.id)).status_code, 409)
-        self.pair(placard_id=str(self.placard.id))
-        self.pair(tag_id=str(self.tag.id))
-        self.assertEqual(self.pair(placard_id=str(self.placard.id)).status_code, 409)   # already paired
+    def test_scanning_a_placard_first_holds_nothing(self):
+        other = Placard.objects.create(short_code='CP-DDDD')
+        self.assertEqual(self.pair(placard_id=str(self.placard.id)).data['status'], 'no_tag')
+        self.assertEqual(self.pair(tag_id=str(self.tag.id)).data['status'], 'waiting')   # not paired to CP-AAAA
+        self.assertEqual(self.pair(placard_id=str(other.id)).data['placard']['short_code'], 'CP-DDDD')
+        self.assertFalse(NfcTag.objects.filter(placard=self.placard).exists())
+
+    def test_pair_by_typed_code(self):
+        self.assertEqual(self.pair(tag_id=str(self.tag.id), code='cp zzzz').status_code, 404)
+        self.assertEqual(self.pair(tag_id=str(self.tag.id), code='cp aaaa').data['status'], 'paired')
+
+    def test_held_tag_meeting_a_paired_placard_is_a_conflict_until_repaired(self):
+        self.pair(tag_id=str(self.tag.id), code='CP-AAAA')
+        new = NfcTag.objects.create(product='cleanpulse')
+        self.pair(tag_id=str(new.id))
+        res = self.pair(placard_id=str(self.placard.id))
+        self.assertEqual((res.status_code, res.data['can_repair'], res.data['tag_id'], res.data['placard']['nfc_tag_id']),
+                         (409, True, str(new.id), str(self.tag.id)))
+        self.assertEqual(self.pair(tag_id=str(new.id), placard_id=str(self.placard.id), repair=True).data['status'], 'paired')
+        self.tag.refresh_from_db()
+        self.assertIsNone(self.tag.placard)
+        self.assertEqual(self.log(), [('paired', 'CP-AAAA', self.tag.id), ('unpaired', 'CP-AAAA', self.tag.id),
+                                      ('paired', 'CP-AAAA', new.id)])
+
+    def test_paired_tag_cannot_take_a_second_placard_until_repaired(self):
+        other = Placard.objects.create(short_code='CP-DDDD')
+        self.pair(tag_id=str(self.tag.id), code='CP-AAAA')
         self.assertEqual(self.pair(tag_id=str(self.tag.id)).status_code, 409)
+        self.assertEqual(self.pair(tag_id=str(self.tag.id), code='CP-DDDD').status_code, 409)
+        self.assertEqual(self.pair(tag_id=str(self.tag.id), code='CP-DDDD', repair=True).status_code, 200)
+        self.tag.refresh_from_db()
+        self.assertEqual(self.tag.placard, other)
 
-    def test_other_products_tag_rejected(self):
-        taprate_tag = NfcTag.objects.create(product='taprate')
-        self.pair(placard_id=str(self.placard.id))
-        self.assertEqual(self.pair(tag_id=str(taprate_tag.id)).status_code, 409)
+    def test_repair_never_overrides_location_or_product(self):
+        at_desk = NfcTag.objects.create(location=Location.objects.create(
+            organization=make_org(taprate=trial()), name='Desk'))
+        taprate = NfcTag.objects.create(product='taprate')
+        for tag in (at_desk, taprate):
+            res = self.pair(tag_id=str(tag.id), code='CP-AAAA', repair=True)
+            self.assertEqual((res.status_code, res.data['can_repair']), (409, False))
+
+    def test_unpair_is_logged(self):
+        self.pair(tag_id=str(self.tag.id), code='CP-AAAA')
+        res = api(self.staff).post(f'/api/admin/placards/{self.placard.id}/unpair/')
+        self.assertIsNone(res.data['nfc_tag_id'])
+        self.assertEqual(self.log()[-1], ('unpaired', 'CP-AAAA', self.tag.id))
+
+    def test_tap_check_restarts_when_the_tag_changes(self):
+        tap = lambda: APIClient().post(f'/api/placards/{self.placard.id}/tap/')
+        self.assertEqual(tap().status_code, 204)
+        get = lambda: api(self.staff).get(f'/api/admin/placards/{self.placard.id}/').data
+        self.assertEqual(get()['tag_type'], 'inline')       # tapped without a paired tag
+        self.pair(tag_id=str(self.tag.id), code='CP-AAAA')
+        self.assertEqual((get()['tag_type'], get()['last_nfc_at']), ('seritag', None))
+        tap()
+        self.assertIsNotNone(get()['last_nfc_at'])
 
     def test_staff_only(self):
         owner = make_user(make_org(cleanpulse=trial()))
         self.assertEqual(api(owner).post('/api/admin/pairing/', {'placard_id': str(self.placard.id)},
                                          format='json').status_code, 403)
+
+
+class StaffHardwareListTests(TestCase):
+    """Paired tags follow their placard in every staff list, however they were linked."""
+
+    def setUp(self):
+        self.staff = make_staff()
+        self.org   = make_org(cleanpulse=trial())
+        self.batch = PlacardBatch.objects.create(quantity=3)
+        self.room  = Location.objects.create(organization=self.org, name='=Staff Restroom', product=CLEANPULSE)
+        self.claimed = Placard.objects.create(short_code='CP-AAAA', batch=self.batch, organization=self.org, location=self.room)
+        self.stock   = Placard.objects.create(short_code='CP-BBBB', batch=self.batch)
+        Placard.objects.create(short_code='CP-CCCC', batch=self.batch)
+        # Linked by hand in Django admin after the claim: tag.organization was never set
+        self.tag = NfcTag.objects.create(product='cleanpulse', placard=self.claimed)
+        NfcTag.objects.create(product='cleanpulse', placard=self.stock)
+
+    def codes(self, query):
+        return [p['short_code'] for p in api(self.staff).get(f'/api/admin/placards/?{query}').data['items']]
+
+    def test_filters_are_independent(self):
+        self.assertEqual(self.codes('paired=yes'), ['CP-AAAA', 'CP-BBBB'])   # includes the claimed one
+        self.assertEqual(self.codes('paired=no'), ['CP-CCCC'])
+        self.assertEqual(self.codes('paired=yes&claimed=no'), ['CP-BBBB'])
+        APIClient().post(f'/api/placards/{self.stock.id}/tap/')
+        self.assertEqual(self.codes('paired=yes&tapped=no'), ['CP-AAAA'])
+
+    def test_org_page_shows_the_placards_location(self):
+        base = f'/api/admin/orgs/{self.org.id}/'
+        tags = api(self.staff).get(base + 'tags/').data['items']
+        self.assertEqual([(t['placard_code'], t['location_name']) for t in tags], [('CP-AAAA', '=Staff Restroom')])
+        self.assertEqual(api(self.staff).get(base).data['stats']['tags'], 1)
+        self.assertTrue(api(self.staff).get(base + 'locations/').data['items'][0]['has_tag'])
+        listed = {t['placard_code']: t for t in api(self.staff).get('/api/admin/tags/?status=claimed').data['items']}
+        self.assertEqual(listed['CP-AAAA']['org_name'], 'Acme')
+        self.assertEqual(api(self.staff).get('/api/admin/tags/?status=assignable').data['items'], [])
+
+    def test_placard_tag_cannot_be_released_on_its_own(self):
+        self.assertEqual(api(self.staff).post(f'/api/admin/tags/{self.tag.id}/release/').status_code, 409)
+
+    def test_audit_csv(self):
+        import csv, io
+        res = api(self.staff).get(f'/api/admin/placard-batches/{self.batch.id}/audit.csv')
+        rows = {r['short_code']: r for r in csv.DictReader(io.StringIO(res.content.decode()))}
+        self.assertEqual((rows['CP-AAAA']['tag_type'], rows['CP-AAAA']['nfc_tag_id'], rows['CP-AAAA']['location']),
+                         ('seritag', str(self.tag.id), "'=Staff Restroom"))
+        self.assertEqual((rows['CP-CCCC']['tag_type'], rows['CP-CCCC']['last_nfc_at']), ('none', ''))
 
 
 class PlacardClaimAndSessionTests(TestCase):
@@ -820,6 +919,25 @@ class PlacardClaimAndSessionTests(TestCase):
         status_ = APIClient().get(f'/api/tags/{self.tag.id}/').data
         self.assertEqual((status_['claimed'], status_['placard_id'], status_['product']),
                          (True, str(self.placard.id), 'cleanpulse'))
+
+    def test_responses_record_placard_and_qr_or_nfc(self):
+        self.claim(location_name='Restroom')
+        question = Question.objects.get(question_type='rating')
+        def submit(url, body=None):
+            token = APIClient().post(url, body or {}, format='json').data['token']
+            res = APIClient().post(f'/api/survey/{token}/response/',
+                                   {'responses': [{'question_id': str(question.id), 'rating': 5}]}, format='json')
+            self.assertEqual(res.status_code, 201, res.data)
+            r = SurveyResponse.objects.order_by('-created_at').first()
+            return r.placard, r.via, r.is_test
+        placard_url = f'/api/placards/{self.placard.id}/session/'
+        self.assertEqual(submit(placard_url), (self.placard, 'qr', False))
+        self.placard.refresh_from_db()
+        self.assertIsNone(self.placard.last_nfc_at)
+        self.assertEqual(submit(placard_url, {'via': 'nfc'}), (self.placard, 'nfc', False))
+        self.assertEqual(submit(f'/api/tags/{self.tag.id}/session/'), (self.placard, 'nfc', False))
+        self.placard.refresh_from_db()
+        self.assertIsNotNone(self.placard.last_nfc_at)
 
     def test_placard_session_rate_limited_per_ip(self):
         self.claim(location_name='Restroom')

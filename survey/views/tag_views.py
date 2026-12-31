@@ -10,7 +10,8 @@ from django.utils import timezone
 from django.core.cache import cache
 
 from ..permissions import HasActiveAccess
-from ..products import get_product
+from ..pairing import record_nfc_tap
+from ..products import CLEANPULSE, get_product
 from ..models import NfcTag, Location
 
 # Session token TTL in seconds (30 minutes)
@@ -65,6 +66,13 @@ class NfcTagView(APIView):
             product=get_product(request),
         )
 
+        # Cleanpulse tags only ever report through a placard
+        if location.product == CLEANPULSE:
+            return Response(
+                {'detail': 'Cleanpulse tags are set up through their placard.'},
+                status=status.HTTP_409_CONFLICT
+            )
+
         tag = get_object_or_404(NfcTag, id=tag_id)
 
         # Tags on placards are claimed by claiming the placard
@@ -116,6 +124,9 @@ class TagSessionView(APIView):
     def post(self, request, tag_id):
         tag = get_object_or_404(NfcTag.objects.select_related('placard__location', 'location'), id=tag_id)
 
+        if tag.placard_id:
+            record_nfc_tap(tag.placard_id)
+
         # Paired tags follow their placard; others link straight to a location.
         location = tag.placard.location if tag.placard else tag.location
         if not location or not location.active:
@@ -151,6 +162,9 @@ class TagSessionView(APIView):
         session_data = json.dumps({
             'location_id': str(location.id),
             'tag_id':      str(tag_id),
+            'placard_id':  str(tag.placard_id) if tag.placard_id else None,
+            'source':      'nfc',
+            'via':         'nfc',
         })
         cache.set(f'survey_session:{token}', session_data, SESSION_TTL)
 

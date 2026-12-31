@@ -1,7 +1,7 @@
 from django.contrib import admin
 from .models import (
     Organization, Subscription, User, Survey, Incentive, Location, SurveyResponse, Alert, NfcTag,
-    Placard, PlacardBatch,
+    PairingLog, Placard, PlacardBatch,
 )
 
 admin.site.register(Organization)
@@ -12,9 +12,36 @@ admin.site.register(Incentive)
 admin.site.register(Location)
 admin.site.register(SurveyResponse)
 admin.site.register(Alert)
-admin.site.register(NfcTag)
 admin.site.register(Placard)
 admin.site.register(PlacardBatch)
+
+
+@admin.register(NfcTag)
+class NfcTagAdmin(admin.ModelAdmin):
+    """
+    Links are read-only here: pair on a phone (tap the tag, then scan or type the
+    code) so every change goes through pairing.py and is logged.
+    """
+    list_display    = ['id', 'product', 'placard', 'location', 'created_at']
+    list_filter     = ['product']
+    search_fields   = ['id', 'placard__short_code']
+    readonly_fields = ['id', 'placard', 'location', 'organization', 'claimed_at', 'created_at']
+
+
+@admin.register(PairingLog)
+class PairingLogAdmin(admin.ModelAdmin):
+    list_display  = ['created_at', 'action', 'short_code', 'tag_uid', 'user']
+    list_filter   = ['action']
+    search_fields = ['short_code', 'tag_uid']
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 # from django.contrib import admin
 # from django.db.models import Avg, Count

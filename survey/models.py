@@ -361,6 +361,8 @@ class Placard(models.Model):
                        'Location', null=True, blank=True, on_delete=models.SET_NULL, related_name='placards'
                    )
     claimed_at   = models.DateTimeField(null=True, blank=True)
+    # Last tap of its chip, assigned or not. Cleared when its tag changes (see pairing.py).
+    last_nfc_at  = models.DateTimeField(null=True, blank=True)
     created_at   = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -416,6 +418,24 @@ class NfcTag(models.Model):
         return str(self.id)
 
 
+class PairingLog(models.Model):
+    """One tag ↔ placard link made or removed. Plain values, so it outlives both."""
+    ACTIONS = [('paired', 'Paired'), ('unpaired', 'Unpaired')]
+
+    id         = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    action     = models.CharField(max_length=10, choices=ACTIONS)
+    tag_uid    = models.UUIDField(db_index=True)
+    short_code = models.CharField(max_length=12, db_index=True)
+    user       = models.ForeignKey('User', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.short_code} {self.action} {self.tag_uid}"
+
+
 class Location(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     organization = models.ForeignKey(
@@ -466,6 +486,13 @@ class SurveyResponse(models.Model):
                            Question, null=True, blank=True,
                            on_delete=models.SET_NULL, related_name='responses'
                        )
+    # Which display the customer used, and how. Blank for previews and demos;
+    # placard is null for TapRate's direct tags / location QRs.
+    placard          = models.ForeignKey(
+                           Placard, null=True, blank=True,
+                           on_delete=models.SET_NULL, related_name='responses'
+                       )
+    via              = models.CharField(max_length=3, blank=True, choices=[('qr', 'QR'), ('nfc', 'NFC')])
     # Null for answers to 'issues' questions — see ResponseIssue.
     rating           = models.IntegerField(choices=[(i, str(i)) for i in range(1, 6)], null=True, blank=True)
     comment          = models.TextField(blank=True)

@@ -34,7 +34,7 @@ from .contact_views import (
 from .billing_views import CheckoutView, PortalView, StartTrialView, WebhookView
 from .survey_views import PublicSurveyDetailView, SurveyResponseView, QrSessionView
 from .placard_views import (
-    PlacardDetailView, PlacardSessionView, PlacardByCodeView, PlacardClaimView, BusinessPlacardListView,
+    PlacardDetailView, PlacardSessionView, PlacardTapView, PlacardByCodeView, PlacardClaimView, BusinessPlacardListView,
     AdminPlacardBatchListView, AdminPlacardBatchExportView, AdminPlacardListView,
-    AdminPlacardActionView, AdminPairingView,
+    AdminPlacardDetailView, AdminPlacardActionView, AdminPairingView,
 )
