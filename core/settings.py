@@ -143,7 +143,8 @@ REST_FRAMEWORK = {
 from datetime import timedelta
 SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(minutes=60),
-    'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
+    # How long a sign-in lasts. Not extended by use; the web apps' cookie is also 30 days.
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=30),
 }
 
 ROOT_URLCONF = 'core.urls'

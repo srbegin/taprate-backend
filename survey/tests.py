@@ -185,6 +185,15 @@ class SessionTests(TestCase):
     def refresh(self, token):
         return APIClient().post('/api/auth/token/refresh/', {'refresh': token}, format='json').status_code
 
+    def test_sign_in_lasts_30_days(self):
+        from datetime import datetime, timezone as tz
+        from unittest.mock import patch
+        for days, status in ((29, 200), (31, 401)):
+            signed_in = datetime.now(tz.utc) - timedelta(days=days)
+            with patch('rest_framework_simplejwt.tokens.aware_utcnow', return_value=signed_in):
+                token = self.login().data['tokens']['refresh']
+            self.assertEqual(self.refresh(token), status, f'after {days} days')
+
     def test_password_change_signs_out_other_devices_only(self):
         other, mine = (self.login().data['tokens'] for _ in range(2))
         client = APIClient()
