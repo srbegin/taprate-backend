@@ -1395,11 +1395,13 @@ class CleanpulseAlertEmailTests(TestCase):
         send.assert_called_once()
         return send.call_args.kwargs
 
-    def test_low_rating_email_names_the_stall_and_escapes_everything_typed(self):
+    def test_low_rating_email_names_the_placard_and_escapes_everything_typed(self):
         evil = '<img src=x>'
         msg = self.sent(tasks.send_alert, str(self.alert(
             comment=evil, recovery_triggered=True, recovery_comment=evil, recovery_email='"<i>"@example.com').id))
-        self.assertEqual(msg['subject'], "Low rating alert — <b>Men's</b>, Stall 2 (1/5)")
+        self.assertEqual(msg['subject'], "Low rating alert — <b>Men's</b> (1/5, from Stall 2)")
+        self.assertIn('Rated from: Stall 2', msg['text_body'])
+        self.assertIn('rated from Stall 2', msg['html_body'])
         for raw in (evil, '<b>Men', '<i>'):
             self.assertNotIn(raw, msg['html_body'])
         self.assertIn('until you mark it done', msg['text_body'])
@@ -1407,19 +1409,21 @@ class CleanpulseAlertEmailTests(TestCase):
     def test_taprate_low_rating_email_has_no_repeat_note(self):
         msg = self.sent(tasks.send_alert, str(self.alert(product=TAPRATE, position='', name='Desk').id))
         self.assertEqual(msg['subject'], 'Low rating alert — Desk (1/5)')
+        self.assertNotIn('ated from', msg['text_body'] + msg['html_body'])
         self.assertNotIn('mark it done', msg['text_body'] + msg['html_body'])
 
-    def test_issue_email_has_stall_rating_and_the_visits_comment(self):
+    def test_issue_email_has_place_rating_and_the_visits_comment(self):
         session = uuid.uuid4()
         low = self.alert(name='Room', comment='No soap at all', session_id=session)
         answer = SurveyResponse.objects.create(location=low.location, position='Stall 2', session_id=session)
         issue = self.alert(name='Room', kind='issue', response=answer)
         msg = self.sent(tasks.send_issue_alerts, [str(issue.id), str(low.id)])
-        self.assertEqual(msg['subject'], 'Issue reported — Room, Stall 2: Out of soap')
+        self.assertEqual(msg['subject'], 'Issue reported — Room: Out of soap (reported from Stall 2)')
         for body in (msg['text_body'], msg['html_body']):
             self.assertIn('No soap at all', body)
             self.assertIn('They also rated it', body)
-            self.assertIn('other stalls', body)
+            self.assertIn('other placards in the room', body)
+            self.assertRegex(body, 'Reported from:? Stall 2')
             self.assertIn('until you mark it done', body)
         self.assertEqual(set(Alert.objects.values_list('status', flat=True)), {'owner_notified'})
 
@@ -1466,6 +1470,14 @@ class DisplayLifecycleTests(TestCase):
 
     def mint(self, placard=None):
         return APIClient().post(f'/api/placards/{(placard or self.old).id}/session/', {'via': 'qr'}, format='json').status_code
+
+    def test_business_list_is_by_room_then_place(self):
+        room = self.old.location
+        for i, (place, loc) in enumerate([('Stall 10', room), ('', None), ('entrance', room), ('', room)]):
+            Placard.objects.create(short_code=f'CP-Z{i}', organization=self.org, location=loc, position=place)
+        listed = api(self.user, CLEANPULSE).get('/api/dashboard/placards/').data['items']
+        self.assertEqual([(p['location'] and p['location']['name'], p['position']) for p in listed], [
+            ("Men's Room", ''), ("Men's Room", 'entrance'), ("Men's Room", 'Stall 2'), ("Men's Room", 'Stall 10'), (None, '')])
 
     def test_position_is_set_edited_and_cleared_by_a_move(self):
         self.assertEqual(self.old.position, 'Stall 2')

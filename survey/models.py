@@ -364,7 +364,7 @@ class Placard(models.Model):
                        'Location', null=True, blank=True, on_delete=models.SET_NULL, related_name='placards'
                    )
     claimed_at   = models.DateTimeField(null=True, blank=True)
-    # Which stall it's in ("Stall 2", "Accessible stall"). Blank = the whole room.
+    # Where in the room it is ("Entrance", "Stall 2"). The app asks for it; blank = not set yet.
     position     = models.CharField(max_length=40, blank=True)
     # Which survey steps it opens; at least the rating or the issues (see displays.set_steps).
     ask_rating   = models.BooleanField(default=True)
@@ -630,7 +630,7 @@ class Alert(models.Model):
     issue_label      = models.CharField(max_length=80, blank=True)
     report_count     = models.IntegerField(default=1)
     last_reported_at = models.DateTimeField(null=True, blank=True)
-    # Stalls that reported it, in order: ["Stall 1", "Stall 3"]. Whole-room placards add nothing.
+    # Where it was reported from, in order: ["Entrance", "Stall 3"] (see Placard.position).
     positions        = models.JSONField(default=list, blank=True)
     status          = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     created_at      = models.DateTimeField(auto_now_add=True)

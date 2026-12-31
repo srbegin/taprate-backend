@@ -10,6 +10,7 @@ replaced, put back. The only place retired_at / problem / replaced_by change.
 A placard that was in use and then goes quiet may be gone without anyone noticing,
 so the business is asked once by email (see quiet() and tasks.check_quiet_displays).
 """
+import re
 from datetime import timedelta
 
 from django.core import signing
@@ -39,6 +40,14 @@ STATE_FIELDS = ['retired_at', 'problem', 'problem_at', 'replacement_sent_at', 'r
 
 class DisplayConflict(Exception):
     """The placard's current state doesn't allow this. str(e) is shown to the user."""
+
+
+def by_room_and_place(placard):
+    """Sort key: room, then place in it, with Stall 2 before Stall 10. No room = last."""
+    def natural(text):
+        return [int(part) if i % 2 else part.casefold() for i, part in enumerate(re.split(r'(\d+)', text))]
+    room = placard.location.name if placard.location else ''
+    return not placard.location, natural(room), natural(placard.position), placard.short_code
 
 
 def clean_position(value):

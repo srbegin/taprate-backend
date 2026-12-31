@@ -38,7 +38,7 @@ from ..chip_import import ChipFileError, read_chip_file
 from ..defaults import default_survey_for
 from ..displays import (
     DAMAGED, IN_SERVICE, MISSING, REPLACEMENT_NEEDED, STEP_FIELDS, DisplayConflict,
-    clean_position, confirm_still_up, hand_over, mark_sent, placard_for_token, report_problem, restore, retire,
+    by_room_and_place, clean_position, confirm_still_up, hand_over, mark_sent, placard_for_token, report_problem, restore, retire,
     set_steps,
 )
 from ..models import Location, NfcTag, Placard, PlacardBatch, User
@@ -244,9 +244,9 @@ class PlacardClaimView(APIView):
     POST /api/placards/<id>/claim/
       { "location_id": "<uuid>" }       add to an existing location, or
       { "location_name": "Men's Room" } create a location (default survey), or
-      { "replaces": "<uuid>" }          take over another placard's location, stall and steps,
+      { "replaces": "<uuid>" }          take over another placard's location, place and steps,
                                         and retire that one
-    Optional: "position" = which stall (blank = whole room); "ask_rating" / "ask_issues" /
+    Optional: "position" = where in the room, e.g. "Entrance" or "Stall 2"; "ask_rating" / "ask_issues" /
     "ask_comments" = the survey steps it opens (at least the rating or the issues).
 
     Re-claiming a placard the org already owns moves it to the new location, and
@@ -371,9 +371,8 @@ class BusinessPlacardListView(APIView):
             Placard.objects
             .filter(organization=request.user.organization, product=get_product(request), replaced_by__isnull=True)
             .select_related('location', 'nfc_tag')
-            .order_by('location__name', 'position', 'short_code')
         )
-        return Response(list_response([_business(p) for p in placards]))
+        return Response(list_response([_business(p) for p in sorted(placards, key=by_room_and_place)]))
 
 
 class BusinessPlacardView(APIView):

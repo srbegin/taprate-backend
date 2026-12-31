@@ -300,11 +300,6 @@ def _alert_recipient(org):
     return owner.email if owner else None
 
 
-def _where(alert):
-    """'Men's Room, Stall 2' — the stall only when the report came from one."""
-    return ', '.join(filter(None, [alert.location.name, alert.survey_response.position]))
-
-
 def _visit_comment(response):
     """The visit's comment, which is saved on its first answer only."""
     if response.comment or not response.session_id:
@@ -353,7 +348,8 @@ def send_alert(self, alert_id):
         return
 
     survey_response   = alert.survey_response
-    location_name     = _where(alert)
+    location_name     = alert.location.name
+    place             = survey_response.position      # which placard in the room; not where the problem is
     rating            = alert.rating
     stars             = '★' * rating + '☆' * (5 - rating)
     brand             = get_brand(alert.location.product)
@@ -368,7 +364,7 @@ def send_alert(self, alert_id):
     recovery_comment    = survey_response.recovery_comment or ''
     recovery_email_addr = survey_response.recovery_email or ''
 
-    subject = f"Low rating alert — {location_name} ({rating}/5)"
+    subject = f"Low rating alert — {location_name} ({rating}/5{f', from {place}' if place else ''})"
 
     # ── Plain-text body ────────────────────────────────────────────────────
     text_lines = [
@@ -377,6 +373,8 @@ def send_alert(self, alert_id):
         f"Rating: {rating}/5",
         f"Location: {location_name}",
     ]
+    if place:
+        text_lines.append(f"Rated from: {place}")
     if comment:
         text_lines.append(f"Comment: {comment}")
     if recovery_triggered:
@@ -452,7 +450,7 @@ def send_alert(self, alert_id):
         <p style="margin: 0 0 4px; font-size: 28px; letter-spacing: 2px; color: #111;">
           {stars}
         </p>
-        <p style="margin: 0; font-size: 13px; color: #888;">{rating} out of 5</p>
+        <p style="margin: 0; font-size: 13px; color: #888;">{rating} out of 5{f', rated from {escape(place)}' if place else ''}</p>
         {comment_html}
       </div>
 
@@ -530,16 +528,18 @@ def send_issue_alerts(self, alert_ids):
     dashboard_url = brand.frontend_url + brand.alerts_dashboard_path
     labels        = [a.issue_label for a in alerts if a.kind == 'issue']
     comment       = _visit_comment(alerts[0].survey_response)
-    where         = _where(alerts[0])
+    place         = alerts[0].survey_response.position      # which placard in the room; not where the problem is
     done          = 'mark it done' if brand.product == CLEANPULSE else 'resolve it'     # each dashboard's button
     repeat_note   = f"Repeat reports of the same issue won't email you again until you {done}."
-    if alerts[0].survey_response.position:
-        repeat_note += " That includes other stalls: your dashboard lists every stall that reported it."
+    if place:
+        repeat_note += " That includes reports from other placards in the room: your dashboard lists where they came from."
 
-    subject = f"Issue reported — {where}: {', '.join(labels)}"
+    subject = f"Issue reported — {location.name}: {', '.join(labels)}{f' (reported from {place})' if place else ''}"
 
-    text_lines = [f"A customer reported {'an issue' if len(labels) == 1 else 'issues'} at {where}:", '']
+    text_lines = [f"A customer reported {'an issue' if len(labels) == 1 else 'issues'} at {location.name}:", '']
     text_lines += [f"  • {label}" for label in labels]
+    if place:
+        text_lines += ['', f"Reported from: {place}"]
     if low_rating:
         text_lines += ['', f"They also rated it {low_rating}/5."]
     if comment:
@@ -564,6 +564,9 @@ def send_issue_alerts(self, alert_ids):
         f'<span style="color: #111;">{"★" * low_rating}{"☆" * (5 - low_rating)}</span> {low_rating} out of 5.</p>'
         if low_rating else ''
     )
+    place_html = (
+        f'<p style="margin: 12px 0 0; font-size: 13px; color: #888;">Reported from {escape(place)}</p>' if place else ''
+    )
     html_body = f"""
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
                 max-width: 480px; margin: 0 auto; padding: 32px 24px; color: #111;">
@@ -574,12 +577,13 @@ def send_issue_alerts(self, alert_ids):
         {'Issue' if len(labels) == 1 else 'Issues'} reported
       </h1>
       <p style="font-size: 15px; color: #555; margin: 0 0 24px;">
-        A customer reported {'an issue' if len(labels) == 1 else 'issues'} at <strong>{escape(where)}</strong>.
+        A customer reported {'an issue' if len(labels) == 1 else 'issues'} at <strong>{escape(location.name)}</strong>.
       </p>
 
       <div style="background: #fff7ed; border: 1px solid #fed7aa; border-radius: 12px;
                   padding: 20px 24px; margin-bottom: 24px;">
         <ul style="margin: 0; padding-left: 18px;">{issues_html}</ul>
+        {place_html}
         {rating_html}
         {comment_html}
       </div>
@@ -770,13 +774,12 @@ def send_quiet_display_email(self, org_id, product):
     themselves: mail scanners open links, and that would retire working placards.
     """
     from django.utils import timezone
-    from .displays import CHECK_DAYS, check_token, quiet
+    from .displays import CHECK_DAYS, by_room_and_place, check_token, quiet
     from .models import Organization, Placard
 
     org      = Organization.objects.filter(id=org_id).first()
-    placards = list(
-        quiet().filter(organization_id=org_id, product=product)
-        .select_related('location').order_by('location__name', 'position', 'short_code')
+    placards = sorted(
+        quiet().filter(organization_id=org_id, product=product).select_related('location'), key=by_room_and_place,
     )
     if not org or not placards:
         return
