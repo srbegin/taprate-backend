@@ -14,13 +14,13 @@ from html import escape
 from celery import shared_task
 from django.core.management import call_command
 
-from .products import DEFAULT_PRODUCT, get_brand
+from .products import DEFAULT_PRODUCT, TAPRATE, get_brand
 
 logger = logging.getLogger(__name__)
 
 
 def _send_email(*, to: str, subject: str, html_body: str, text_body: str,
-                product: str = DEFAULT_PRODUCT):
+                product: str = DEFAULT_PRODUCT, reply_to: str = None):
     """
     Send a transactional email via Resend, from the product's brand.
     Returns True on success, False on failure (caller retries), or None when
@@ -47,6 +47,7 @@ def _send_email(*, to: str, subject: str, html_body: str, text_body: str,
             'subject': subject,
             'html': html_body,
             'text': text_body,
+            **({'reply_to': reply_to} if reply_to else {}),
         })
         if not response.get('id'):
             logger.error(f'Resend returned unexpected response: {response}')
@@ -665,6 +666,59 @@ def send_incentive_email(self, survey_response_id):
             raise self.retry()
         except self.MaxRetriesExceededError:
             logger.error(f'send_incentive_email: max retries exceeded for {survey_response_id}')
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=60)
+def send_replacement_request(self, placard_id):
+    """
+    Tell staff a business needs a new placard. Like contact leads, always sent from
+    the TapRate domain to CONTACT_NOTIFY_EMAIL. We hold no postal addresses, so
+    replying goes to the owner, to ask where to send it.
+    """
+    from .displays import REPLACEMENT_NEEDED
+    from .models import Placard, User
+
+    placard = (
+        Placard.objects.filter(REPLACEMENT_NEEDED, id=placard_id)
+        .select_related('organization', 'location').first()
+    )
+    if not placard:
+        return      # put back, sent or replaced since
+
+    org   = placard.organization
+    owner = User.objects.filter(organization=org, role='owner').order_by('date_joined').first()
+    where = ' · '.join(filter(None, [placard.location.name if placard.location else '', placard.position]))
+    state = ('Missing: it no longer opens the survey.' if placard.problem == 'missing'
+             else 'Damaged: it keeps working until the new one is set up.')
+    rows  = [
+        ('Business', org.name),
+        ('Owner', owner.email if owner else 'none on file'),
+        ('Placard', placard.short_code),
+        ('Where', where or 'not set'),
+        ('Problem', state),
+    ]
+    admin_url = f"{get_brand(TAPRATE).frontend_url}/admin"
+    todo      = 'Reply to this email to ask the owner where to send it, then mark it sent under Admin → Placards.'
+
+    success = _send_email(
+        to=os.environ.get('CONTACT_NOTIFY_EMAIL', get_brand(TAPRATE).hello_email),
+        subject=f'[{get_brand(placard.product).name}] Replacement needed: {org.name}',
+        html_body=(
+            '<table style="border-collapse:collapse;font-family:sans-serif;font-size:14px;">'
+            + ''.join(f'<tr><td style="padding:4px 12px 4px 0;font-weight:600;">{label}</td>'
+                      f'<td>{escape(value)}</td></tr>' for label, value in rows)
+            + f'</table><p style="font-family:sans-serif;font-size:14px;">{todo}<br>'
+              f'<a href="{admin_url}">{admin_url}</a></p>'
+        ),
+        text_body='\n'.join(f'{label}: {value}' for label, value in rows) + f'\n\n{todo}\n{admin_url}',
+        product=TAPRATE,
+        reply_to=owner.email if owner else None,
+    )
+    if success is False:
+        try:
+            raise self.retry()
+        except self.MaxRetriesExceededError:
+            logger.error(f'send_replacement_request: max retries exceeded for placard {placard_id}')
+
 
 @shared_task
 def cleanup_expired_tokens():

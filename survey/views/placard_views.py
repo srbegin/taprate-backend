@@ -4,13 +4,15 @@ Placards — the physical signs a business claims (see models.Placard).
 Public:
   GET  placards/<id>/              status for the /p and /t entry pages
   POST placards/<id>/session/      mint a survey session (customer scan/tap)
-  POST placards/<id>/tap/          note an NFC tap that starts no session
+  POST placards/<id>/tap/          note a tap or scan that starts no session
 Business (signed in):
   GET  placards/code/<code>/       look up a placard by its printed short code
-  POST placards/<id>/claim/        attach to a location (existing or new)
+  POST placards/<id>/claim/        attach to a location (existing or new), or replace a placard
+  GET  dashboard/placards/, PATCH dashboard/placards/<id>/ (position),
+  POST dashboard/placards/<id>/report/ · /restore/   (see displays.py)
 Staff:
   admin/placard-batches/ (+ export.csv, qr.zip), admin/placards/ (+ unpair,
-  release), admin/pairing/ (pair a placard with an NFC tag from a phone)
+  release, retire, restore, sent), admin/pairing/ (pair a placard with an NFC tag from a phone)
 """
 import csv
 import io
@@ -32,8 +34,12 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ..defaults import default_survey_for
-from ..models import Location, NfcTag, Placard, PlacardBatch
-from ..pairing import PairingConflict, pair, record_nfc_tap, tag_problem, unpair
+from ..displays import (
+    DAMAGED, IN_SERVICE, MISSING, REPLACEMENT_NEEDED, DisplayConflict,
+    clean_position, hand_over, mark_sent, report_problem, restore, retire,
+)
+from ..models import Location, NfcTag, Placard, PlacardBatch, User
+from ..pairing import PairingConflict, pair, record_use, tag_problem, unpair
 from ..permissions import HasActiveAccess
 from ..products import CLEANPULSE, PRODUCTS, get_brand, get_product
 from ..utils.responses import list_response
@@ -43,6 +49,7 @@ from .tag_views import RATE_LIMIT_WINDOW, SESSION_TTL, _get_client_ip
 MAX_BATCH_SIZE    = 500
 PAIRING_TTL       = 60 * 10          # a tapped tag waits 10 minutes for its placard
 CODE_LOOKUP_LIMIT = 20               # short-code lookups per user per minute
+OUT_OF_SERVICE    = 'This display is no longer in service.'
 
 
 def placard_url(placard):
@@ -56,7 +63,12 @@ def _public(placard):
         'product':    placard.product,
         'claimed':    placard.is_claimed,
         'has_nfc':    hasattr(placard, 'nfc_tag'),
+        'retired':    placard.retired_at is not None,
     }
+
+
+def _conflict(error):
+    return Response({'detail': str(error)}, status=status.HTTP_409_CONFLICT)
 
 
 def _tag_type(placard):
@@ -78,6 +90,13 @@ def _admin(placard):
         'nfc_tag_id':    str(tag.id) if tag else None,
         'tag_type':      _tag_type(placard),
         'last_nfc_at':   placard.last_nfc_at,
+        'last_qr_at':    placard.last_qr_at,
+        'position':      placard.position,
+        'retired_at':    placard.retired_at,
+        'problem':       placard.problem,
+        'problem_at':    placard.problem_at,
+        'replacement_sent_at': placard.replacement_sent_at,
+        'replaced_by':   placard.replaced_by.short_code if placard.replaced_by else None,
         'org_name':      placard.organization.name if placard.organization else None,
         'location_name': placard.location.name if placard.location else None,
         'claimed_at':    placard.claimed_at,
@@ -105,8 +124,9 @@ class PlacardSessionView(APIView):
     def post(self, request, pk):
         placard  = get_object_or_404(Placard.objects.select_related('location__survey'), id=pk)
         via      = 'nfc' if request.data.get('via') == 'nfc' else 'qr'
-        if via == 'nfc':
-            record_nfc_tap(placard.id)
+        record_use(placard.id, via)
+        if placard.retired_at:
+            return Response({'detail': OUT_OF_SERVICE, 'code': 'retired'}, status=status.HTTP_410_GONE)
 
         location = placard.location
         if not location or not location.active:
@@ -136,13 +156,15 @@ class PlacardSessionView(APIView):
 
 class PlacardTapView(APIView):
     """
-    POST /api/placards/<id>/tap/ — an NFC tap that doesn't start a survey (not
-    assigned yet, or staff checking it). Session mints record their own taps.
+    POST /api/placards/<id>/tap/  { "via": "nfc" (default) | "qr" }
+    A tap or scan that doesn't start a survey (not assigned yet, retired, or staff
+    checking it). Session mints record their own.
     """
     permission_classes = [AllowAny]
 
     def post(self, request, pk):
-        record_nfc_tap(get_object_or_404(Placard, id=pk).id)
+        via = 'qr' if request.data.get('via') == 'qr' else 'nfc'
+        record_use(get_object_or_404(Placard, id=pk).id, via)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -167,9 +189,13 @@ class PlacardClaimView(APIView):
     """
     POST /api/placards/<id>/claim/
       { "location_id": "<uuid>" }       add to an existing location, or
-      { "location_name": "Men's Room" } create a location (default survey)
+      { "location_name": "Men's Room" } create a location (default survey), or
+      { "replaces": "<uuid>" }          take over another placard's location and position,
+                                        and retire that one
+    "position" (optional) says where in the location it is.
 
-    Re-claiming a placard the org already owns moves it to the new location.
+    Re-claiming a placard the org already owns moves it to the new location, and
+    clears its position unless a new one is sent.
     """
     permission_classes = [IsAuthenticated, HasActiveAccess]
 
@@ -183,18 +209,38 @@ class PlacardClaimView(APIView):
                 {'detail': f'This placard belongs to {get_brand(placard.product).name}.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if placard.retired_at:
+            return Response({'detail': OUT_OF_SERVICE}, status=status.HTTP_409_CONFLICT)
         if placard.organization_id and placard.organization_id != org.id:
             return Response({'detail': 'This placard is registered to another business.'},
                             status=status.HTTP_403_FORBIDDEN)
 
         location_id   = request.data.get('location_id')
         location_name = (request.data.get('location_name') or '').strip()
-        if not location_id and not location_name:
+        replaces      = request.data.get('replaces')
+        if not location_id and not location_name and not replaces:
             return Response({'detail': 'Choose a location or enter a name.'}, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
-            created = False
-            if location_id:
+            created  = False
+            old      = None
+            # Lock in a fixed order: two people may be swapping the same pair
+            locked   = {str(p.id): p for p in Placard.objects.select_for_update()
+                        .filter(id__in=[i for i in (pk, replaces) if i]).order_by('id')}
+            placard  = locked[str(pk)]
+            if placard.retired_at or (placard.organization_id and placard.organization_id != org.id):
+                return Response({'detail': OUT_OF_SERVICE if placard.retired_at
+                                 else 'This placard is registered to another business.'},
+                                status=status.HTTP_409_CONFLICT)
+            if replaces:
+                old = locked.get(str(replaces))
+                if not old or old.id == placard.id or old.organization_id != org.id or old.product != product:
+                    return Response({'detail': 'The placard to replace wasn’t found.'}, status=status.HTTP_404_NOT_FOUND)
+                if old.replaced_by_id or not old.location_id:
+                    return Response({'detail': f'{old.short_code} has already been replaced.'},
+                                    status=status.HTTP_409_CONFLICT)
+                location = old.location
+            elif location_id:
                 location = get_object_or_404(Location, id=location_id, organization=org, product=product)
             else:
                 location = Location.objects.create(
@@ -204,10 +250,18 @@ class PlacardClaimView(APIView):
                 created = True
 
             now = timezone.now()
+            if old:
+                placard.position = old.position
+            elif 'position' in request.data:
+                placard.position = clean_position(request.data['position'])
+            elif placard.location_id != location.id:
+                placard.position = ''
             placard.organization = org
             placard.location     = location
             placard.claimed_at   = placard.claimed_at or now
-            placard.save(update_fields=['organization', 'location', 'claimed_at'])
+            placard.save(update_fields=['organization', 'location', 'claimed_at', 'position'])
+            if old:
+                hand_over(old, placard)
 
             NfcTag.objects.filter(placard=placard).update(organization=org, product=product, claimed_at=now)
 
@@ -217,32 +271,80 @@ class PlacardClaimView(APIView):
         return Response({
             'placard':          _public(placard),
             'location':         {'id': str(location.id), 'name': location.name},
+            'position':         placard.position,
+            'replaced':         old.short_code if old else None,
             'created_location': created,
         })
 
 
+def _business(p):
+    return {
+        'id':           str(p.id),
+        'short_code':   p.short_code,
+        'has_nfc':      bool(_tag_type(p)),
+        'location':     {'id': str(p.location.id), 'name': p.location.name} if p.location else None,
+        'position':     p.position,
+        'claimed_at':   p.claimed_at,
+        'last_used_at': p.last_used_at,
+        'retired_at':   p.retired_at,
+        'problem':      p.problem,
+        'problem_at':   p.problem_at,
+        'replacement_sent_at': p.replacement_sent_at,
+    }
+
+
 class BusinessPlacardListView(APIView):
-    """GET /api/dashboard/placards/ — the business's placards and where each one reports."""
+    """
+    GET /api/dashboard/placards/ — the business's placards and where each one reports.
+    Includes missing ones until they're replaced; replaced ones are left out.
+    """
     permission_classes = [IsAuthenticated, HasActiveAccess]
 
     def get(self, request):
         placards = (
             Placard.objects
-            .filter(organization=request.user.organization, product=get_product(request))
+            .filter(organization=request.user.organization, product=get_product(request), replaced_by__isnull=True)
             .select_related('location', 'nfc_tag')
-            .order_by('location__name', 'short_code')
+            .order_by('location__name', 'position', 'short_code')
         )
-        data = [
-            {
-                'id':         str(p.id),
-                'short_code': p.short_code,
-                'has_nfc':    bool(_tag_type(p)),
-                'location':   {'id': str(p.location.id), 'name': p.location.name} if p.location else None,
-                'claimed_at': p.claimed_at,
-            }
-            for p in placards
-        ]
-        return Response(list_response(data))
+        return Response(list_response([_business(p) for p in placards]))
+
+
+class BusinessPlacardView(APIView):
+    """
+    PATCH dashboard/placards/<id>/           { "position": "Stall 2" }
+    POST  dashboard/placards/<id>/report/    { "problem": "missing" | "damaged" }
+    POST  dashboard/placards/<id>/restore/   it turned up / it's fine
+    """
+    permission_classes = [IsAuthenticated, HasActiveAccess]
+
+    def _get(self, request, pk):
+        return get_object_or_404(Placard, id=pk, organization=request.user.organization, product=get_product(request))
+
+    def patch(self, request, pk, action=None):
+        if action:
+            return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
+        placard = self._get(request, pk)
+        placard.position = clean_position(request.data.get('position'))
+        placard.save(update_fields=['position'])
+        return Response(_business(placard))
+
+    def post(self, request, pk, action=None):
+        placard = self._get(request, pk)
+        try:
+            if action == 'report':
+                problem = request.data.get('problem')
+                if problem not in (MISSING, DAMAGED):
+                    return Response({'detail': 'Say whether it is missing or damaged.'},
+                                    status=status.HTTP_400_BAD_REQUEST)
+                placard = report_problem(placard.id, problem)
+            elif action == 'restore':
+                placard = restore(placard.id)
+            else:
+                return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
+        except DisplayConflict as e:
+            return _conflict(e)
+        return Response(_business(placard))
 
 
 def _csv_text(value):
@@ -260,7 +362,7 @@ class AdminPlacardBatchListView(APIView):
     def get(self, request):
         data = []
         for batch in PlacardBatch.objects.all():
-            placards = batch.placards.all()
+            placards = batch.placards.filter(IN_SERVICE)
             data.append({
                 'id':         str(batch.id),
                 'product':    batch.product,
@@ -270,6 +372,7 @@ class AdminPlacardBatchListView(APIView):
                 'paired':     placards.filter(nfc_tag__isnull=False).count(),
                 'tapped':     placards.filter(last_nfc_at__isnull=False).count(),
                 'claimed':    placards.filter(location__isnull=False).count(),
+                'retired':    batch.placards.exclude(IN_SERVICE).count(),
             })
         return Response(list_response(data))
 
@@ -312,7 +415,7 @@ class AdminPlacardBatchExportView(APIView):
 
     def get(self, request, pk, fmt):
         batch    = get_object_or_404(PlacardBatch, id=pk)
-        placards = list(batch.placards.select_related('nfc_tag', 'organization', 'location').order_by('short_code'))
+        placards = list(batch.placards.select_related('nfc_tag', 'organization', 'location', 'replaced_by').order_by('short_code'))
         stamp    = batch.created_at.strftime('%Y%m%d')
 
         if fmt == 'csv':
@@ -329,13 +432,17 @@ class AdminPlacardBatchExportView(APIView):
         if fmt == 'audit':
             buf = io.StringIO()
             writer = csv.writer(buf)
-            writer.writerow(['short_code', 'tag_type', 'nfc_tag_id', 'last_nfc_at', 'business', 'location'])
+            writer.writerow(['short_code', 'tag_type', 'nfc_tag_id', 'last_nfc_at', 'business', 'location',
+                             'position', 'last_qr_at', 'retired_at', 'problem', 'replaced_by'])
             for p in placards:
                 row = _admin(p)
                 writer.writerow([
                     row['short_code'], row['tag_type'] or 'none', row['nfc_tag_id'] or '',
                     p.last_nfc_at.isoformat(timespec='seconds') if p.last_nfc_at else '',
-                    _csv_text(row['org_name']), _csv_text(row['location_name']),
+                    _csv_text(row['org_name']), _csv_text(row['location_name']), _csv_text(p.position),
+                    p.last_qr_at.isoformat(timespec='seconds') if p.last_qr_at else '',
+                    p.retired_at.isoformat(timespec='seconds') if p.retired_at else '',
+                    p.problem, row['replaced_by'] or '',
                 ])
             response = HttpResponse(buf.getvalue(), content_type='text/csv')
             response['Content-Disposition'] = f'attachment; filename="placard-audit-{stamp}-{batch.product}.csv"'
@@ -358,15 +465,23 @@ class AdminPlacardBatchExportView(APIView):
 
 class AdminPlacardListView(APIView):
     """
-    GET admin/placards/?batch=<id>&paired=yes|no&tapped=yes|no&claimed=yes|no
+    GET admin/placards/?batch=<id>&paired=yes|no&tapped=yes|no&claimed=yes|no&retired=yes|no
     The filters are independent: a placard at a business is still paired.
+    ?replacement=needed → only those waiting for staff to send a new one, with the owner's email.
     """
-    FILTERS = {'paired': 'nfc_tag', 'tapped': 'last_nfc_at', 'claimed': 'location'}
+    FILTERS = {'paired': 'nfc_tag', 'tapped': 'last_nfc_at', 'claimed': 'location', 'retired': 'retired_at'}
 
     permission_classes = [IsAdminUser]
 
     def get(self, request):
-        qs = Placard.objects.select_related('organization', 'location', 'nfc_tag')
+        qs = Placard.objects.select_related('organization', 'location', 'nfc_tag', 'replaced_by')
+        if request.query_params.get('replacement') == 'needed':
+            placards = list(qs.filter(REPLACEMENT_NEEDED).order_by('problem_at'))
+            owners   = dict(User.objects.filter(organization__in=[p.organization_id for p in placards], role='owner')
+                            .order_by('-date_joined').values_list('organization_id', 'email'))
+            return Response(list_response([
+                {**_admin(p), 'owner_email': owners.get(p.organization_id)} for p in placards
+            ]))
         if request.query_params.get('batch'):
             qs = qs.filter(batch_id=request.query_params['batch'])
         for param, field in self.FILTERS.items():
@@ -385,18 +500,35 @@ class AdminPlacardDetailView(APIView):
 
 
 class AdminPlacardActionView(APIView):
-    """POST admin/placards/<id>/unpair/ · POST admin/placards/<id>/release/"""
+    """
+    POST admin/placards/<id>/<action>/
+      unpair   remove its NFC tag
+      release  take it off the business. In service → back to stock; retired → stays retired
+      retire   out of service, no replacement
+      restore  back in service where it was (or back to stock)
+      sent     its replacement is in the post
+    """
     permission_classes = [IsAdminUser]
 
     def post(self, request, pk, action):
         placard = get_object_or_404(Placard, id=pk)
         if action == 'unpair':
             unpair(placard, request.user)
-        else:   # release: back to unclaimed stock (pairing kept)
-            placard.organization = None
-            placard.location     = None
-            placard.claimed_at   = None
-            placard.save(update_fields=['organization', 'location', 'claimed_at'])
+        elif action == 'retire':
+            retire(placard.id)
+        elif action == 'restore':
+            restore(placard.id, staff=True)
+        elif action == 'sent':
+            try:
+                mark_sent(placard.id)
+            except DisplayConflict as e:
+                return _conflict(e)
+        else:   # release (pairing kept)
+            placard.organization = placard.location = placard.claimed_at = None
+            placard.problem_at   = placard.replacement_sent_at = None
+            placard.position     = placard.problem = ''
+            placard.save(update_fields=['organization', 'location', 'claimed_at', 'position',
+                                        'problem', 'problem_at', 'replacement_sent_at'])
             NfcTag.objects.filter(placard=placard).update(organization=None, claimed_at=None)
         return Response(_admin(Placard.objects.get(id=pk)))
 

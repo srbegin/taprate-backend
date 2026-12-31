@@ -9,6 +9,7 @@ from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from ..displays import IN_SERVICE, REPLACEMENT_NEEDED
 from ..models import Location, NfcTag, Organization, Placard, SurveyResponse
 from ..products import TAPRATE
 from ..utils.responses import list_response
@@ -73,9 +74,10 @@ class AdminOverviewView(APIView):
             'tags_total':        NfcTag.objects.count(),
             'tags_claimed':      NfcTag.objects.filter(TAG_CLAIMED).count(),
             'tags_unclaimed':    NfcTag.objects.exclude(TAG_CLAIMED).count(),
-            'placards_total':    Placard.objects.count(),
-            'placards_paired':   Placard.objects.filter(nfc_tag__isnull=False).count(),
-            'placards_claimed':  Placard.objects.filter(location__isnull=False).count(),
+            'placards_total':    Placard.objects.filter(IN_SERVICE).count(),
+            'placards_paired':   Placard.objects.filter(IN_SERVICE, nfc_tag__isnull=False).count(),
+            'placards_claimed':  Placard.objects.filter(IN_SERVICE, location__isnull=False).count(),
+            'replacements_needed': Placard.objects.filter(REPLACEMENT_NEEDED).count(),
         })
 
 
@@ -240,7 +242,8 @@ class AdminOrgLocationsView(APIView):
             Location.objects
             .filter(organization=org)
             .annotate(has_tag=Exists(NfcTag.objects.filter(
-                Q(location_id=OuterRef('pk')) | Q(placard__location_id=OuterRef('pk'))
+                Q(location_id=OuterRef('pk'))
+                | Q(placard__location_id=OuterRef('pk'), placard__retired_at__isnull=True)
             )))
             .order_by('name')
         )
@@ -273,6 +276,7 @@ class AdminOrgTagsView(APIView):
             data.append({
                 'id':            str(tag.id),
                 'placard_code':  tag.placard.short_code if tag.placard else None,
+                'retired':       bool(tag.placard and tag.placard.retired_at),
                 'location_id':   str(location.id) if location else None,
                 'location_name': location.name if location else None,
                 'claimed_at':    tag.placard.claimed_at if tag.placard else tag.claimed_at,

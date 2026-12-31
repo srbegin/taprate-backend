@@ -1019,6 +1019,146 @@ class PlacardClaimAndSessionTests(TestCase):
 
 # ── Cleanpulse dashboard endpoints ───────────────────────────────────────────
 
+class DisplayLifecycleTests(TestCase):
+    """Missing, damaged, retired, replaced, put back (displays.py)."""
+
+    def setUp(self):
+        cache.clear()
+        self.org   = make_org(cleanpulse=trial())
+        self.user  = make_user(self.org)
+        self.staff = make_staff()
+        self.old   = Placard.objects.create(short_code='CP-AAAA')
+        self.new   = Placard.objects.create(short_code='CP-BBBB')
+        self.tag   = NfcTag.objects.create(product='cleanpulse', placard=self.old)
+        self.claim(self.old, location_name="Men's Room", position='  Stall   2 ')
+        self.old.refresh_from_db()
+
+    def claim(self, placard, user=None, **body):
+        return api(user or self.user, CLEANPULSE).post(f'/api/placards/{placard.id}/claim/', body, format='json')
+
+    def business(self, action, placard=None, user=None, **body):
+        return api(user or self.user, CLEANPULSE).post(
+            f'/api/dashboard/placards/{(placard or self.old).id}/{action}/', body, format='json')
+
+    def admin(self, action, placard=None):
+        return api(self.staff).post(f'/api/admin/placards/{(placard or self.old).id}/{action}/')
+
+    def queue(self):
+        return [p['short_code'] for p in api(self.staff).get('/api/admin/placards/?replacement=needed').data['items']]
+
+    def mint(self, placard=None):
+        return APIClient().post(f'/api/placards/{(placard or self.old).id}/session/', {'via': 'qr'}, format='json').status_code
+
+    def test_position_is_set_edited_and_cleared_by_a_move(self):
+        self.assertEqual(self.old.position, 'Stall 2')
+        client = api(self.user, CLEANPULSE)
+        res = client.patch(f'/api/dashboard/placards/{self.old.id}/', {'position': 'Exit'}, format='json')
+        self.assertEqual(res.data['position'], 'Exit')
+        self.claim(self.old, location_id=str(self.old.location_id))
+        self.old.refresh_from_db()
+        self.assertEqual(self.old.position, 'Exit')          # same restroom: kept
+        self.claim(self.old, location_name='Staff')
+        self.old.refresh_from_db()
+        self.assertEqual(self.old.position, '')
+
+    def test_missing_stops_every_way_in(self):
+        self.assertEqual(self.mint(), 201)
+        with mock.patch.object(tasks.send_replacement_request, 'delay') as mail, self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.business('report', problem='missing').status_code, 200)
+            self.business('report', problem='missing')        # tapped twice
+        mail.assert_called_once_with(str(self.old.id))
+        self.assertEqual(self.mint(), 410)
+        self.assertEqual(APIClient().post(f'/api/tags/{self.tag.id}/session/').status_code, 410)
+        self.assertTrue(APIClient().get(f'/api/placards/{self.old.id}/').data['retired'])
+        self.assertTrue(APIClient().get(f'/api/tags/{self.tag.id}/').data['retired'])
+        # Whoever holds it can't claim it, nor can its owner move it or staff pair it
+        thief = make_user(make_org('Other', cleanpulse=trial()), 'other@example.com')
+        self.assertEqual(self.claim(self.old, thief, location_name='Mine').status_code, 409)
+        self.assertEqual(self.claim(self.old, location_name='Elsewhere').status_code, 409)
+        res = api(self.staff).post('/api/admin/pairing/', {
+            'tag_id': str(NfcTag.objects.create(product='cleanpulse').id), 'code': 'CP-AAAA', 'repair': True}, format='json')
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(self.queue(), ['CP-AAAA'])
+        status_row = api(self.user, CLEANPULSE).get('/api/dashboard/status/').data['locations'][0]
+        self.assertEqual(status_row['placard_count'], 0)
+
+    def test_damaged_keeps_working_until_replaced(self):
+        self.business('report', problem='damaged')
+        self.assertEqual((self.mint(), self.queue()), (201, ['CP-AAAA']))
+        res = self.claim(self.new, replaces=str(self.old.id))
+        self.assertEqual((res.status_code, res.data['position'], res.data['replaced'], res.data['location']['name']),
+                         (200, 'Stall 2', 'CP-AAAA', "Men's Room"))
+        self.assertEqual((self.mint(), self.mint(self.new), self.queue()), (410, 201, []))
+
+    def test_replacement_leaves_reports_with_the_old_placard(self):
+        survey = Location.objects.get().survey
+        answer = SurveyResponse.objects.create(location=self.old.location, survey=survey, placard=self.old, rating=2)
+        self.business('report', problem='missing')
+        self.claim(self.new, replaces=str(self.old.id))
+        answer.refresh_from_db()
+        self.assertEqual(answer.placard, self.old)
+        listed = [p['short_code'] for p in api(self.user, CLEANPULSE).get('/api/dashboard/placards/').data['items']]
+        self.assertEqual(listed, ['CP-BBBB'])
+        self.assertEqual(self.business('restore').status_code, 409)
+        third = Placard.objects.create(short_code='CP-CCCC')
+        self.assertEqual(self.claim(third, replaces=str(self.old.id)).status_code, 409)     # one successor only
+
+    def test_replace_rules(self):
+        self.assertEqual(self.claim(self.old, replaces=str(self.old.id)).status_code, 404)
+        other = make_user(make_org('Other', cleanpulse=trial()), 'other@example.com')
+        self.assertEqual(self.claim(self.new, other, replaces=str(self.old.id)).status_code, 404)
+        self.assertEqual(self.business('report', user=other, problem='missing').status_code, 404)
+        self.assertEqual(self.business('report', problem='ugly').status_code, 400)
+
+    def test_found_again(self):
+        self.business('report', problem='missing')
+        self.assertEqual(self.business('restore').data['retired_at'], None)
+        self.old.refresh_from_db()
+        self.assertEqual((self.mint(), self.queue(), self.old.position), (201, [], 'Stall 2'))
+
+    def test_staff_actions(self):
+        self.assertEqual(self.admin('sent').status_code, 409)                 # nothing reported
+        self.business('report', problem='missing')
+        self.assertEqual((self.admin('sent').status_code, self.queue()), (200, []))
+        self.admin('release')
+        self.old.refresh_from_db()
+        self.assertEqual((self.old.organization, self.old.problem), (None, ''))
+        self.assertIsNotNone(self.old.retired_at)                             # never claimable again by accident
+        self.admin('restore')
+        self.assertEqual(self.claim(self.old, location_name='Back').status_code, 200)
+
+        self.admin('retire')
+        self.assertEqual((self.mint(), self.queue(), self.business('restore').status_code), (410, [], 409))
+        overview = api(self.staff).get('/api/admin/overview/').data
+        self.assertEqual((overview['placards_total'], overview['replacements_needed']), (1, 0))
+        codes = [p['short_code'] for p in api(self.staff).get('/api/admin/placards/?retired=yes').data['items']]
+        self.assertEqual(codes, ['CP-AAAA'])
+        self.assertEqual(api(self.user).post(f'/api/admin/placards/{self.old.id}/restore/').status_code, 403)
+
+    def test_qr_and_nfc_use_are_kept_apart(self):
+        self.mint()
+        self.old.refresh_from_db()
+        self.assertIsNone(self.old.last_nfc_at)
+        self.assertEqual(self.old.last_used_at, self.old.last_qr_at)
+        self.business('report', problem='missing')
+        APIClient().post(f'/api/placards/{self.old.id}/tap/', {'via': 'nfc'}, format='json')
+        self.old.refresh_from_db()
+        self.assertGreater(self.old.last_used_at, self.old.retired_at)        # someone has it
+
+    def test_request_email(self):
+        self.org.name = '<b>Acme</b>'
+        self.org.save()
+        with mock.patch.object(tasks, '_send_email', return_value=True) as send:
+            tasks.send_replacement_request(str(self.old.id))
+            send.assert_not_called()                                          # nothing reported
+            self.business('report', problem='missing')
+            tasks.send_replacement_request(str(self.old.id))
+        kwargs = send.call_args.kwargs
+        self.assertEqual((kwargs['product'], kwargs['reply_to']), (TAPRATE, 'owner@example.com'))
+        self.assertIn('Men&#x27;s Room · Stall 2', kwargs['html_body'])
+        self.assertNotIn('<b>Acme', kwargs['html_body'])
+
+
 class CleanpulseDashboardTests(TestCase):
 
     def setUp(self):

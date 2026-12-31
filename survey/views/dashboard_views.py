@@ -8,7 +8,7 @@ import json
 from datetime import timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from django.db.models import Avg, Count, FloatField, Max
+from django.db.models import Avg, Count, FloatField, Max, Q
 from django.db.models.functions import TruncDate
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -140,7 +140,8 @@ class StatusView(APIView):
             Location.objects
             .filter(organization=org, product=product, active=True)
             .select_related('survey')
-            .annotate(placard_count=Count('placards', distinct=True))
+            .annotate(placard_count=Count(
+                'placards', filter=Q(placards__retired_at__isnull=True), distinct=True))
             .order_by('name')
         )
         ids = [loc.id for loc in locations]

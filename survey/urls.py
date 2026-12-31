@@ -16,7 +16,7 @@ from .views import (
     IncentiveListCreateView, IncentiveDetailView, IncentiveAssignView,
     RedeemValidateView, RedeemUseView,
     ContactSubmissionView,
-    PlacardDetailView, PlacardSessionView, PlacardTapView, PlacardByCodeView, PlacardClaimView, BusinessPlacardListView,
+    PlacardDetailView, PlacardSessionView, PlacardTapView, PlacardByCodeView, PlacardClaimView, BusinessPlacardListView, BusinessPlacardView,
     AdminPlacardBatchListView, AdminPlacardBatchExportView, AdminPlacardListView, AdminPlacardDetailView,
     AdminPlacardActionView, AdminPairingView,
     DemoSessionView,
@@ -43,6 +43,9 @@ urlpatterns = [
     path('dashboard/locations/<uuid:pk>/resolve-alerts/', LocationResolveAlertsView.as_view()),
     path('dashboard/status/',                           StatusView.as_view()),
     path('dashboard/placards/',                         BusinessPlacardListView.as_view()),
+    path('dashboard/placards/<uuid:pk>/',               BusinessPlacardView.as_view()),
+    path('dashboard/placards/<uuid:pk>/report/',        BusinessPlacardView.as_view(), {'action': 'report'}),
+    path('dashboard/placards/<uuid:pk>/restore/',       BusinessPlacardView.as_view(), {'action': 'restore'}),
 
     # Dashboard — surveys
     path('dashboard/surveys/',              SurveyListView.as_view()),
@@ -113,6 +116,9 @@ urlpatterns = [
     path('admin/placards/<uuid:pk>/',               AdminPlacardDetailView.as_view()),
     path('admin/placards/<uuid:pk>/unpair/',        AdminPlacardActionView.as_view(), {'action': 'unpair'}),
     path('admin/placards/<uuid:pk>/release/',       AdminPlacardActionView.as_view(), {'action': 'release'}),
+    path('admin/placards/<uuid:pk>/retire/',        AdminPlacardActionView.as_view(), {'action': 'retire'}),
+    path('admin/placards/<uuid:pk>/restore/',       AdminPlacardActionView.as_view(), {'action': 'restore'}),
+    path('admin/placards/<uuid:pk>/sent/',          AdminPlacardActionView.as_view(), {'action': 'sent'}),
     path('admin/pairing/',                          AdminPairingView.as_view()),
 
     # Billing

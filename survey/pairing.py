@@ -47,6 +47,8 @@ def pair(tag_id, placard_id, user, repair=False):
     """Link a tag to a placard; with repair=True, existing links on either side are cleared first."""
     placard = Placard.objects.select_for_update().get(id=placard_id)
     tag     = NfcTag.objects.select_for_update().get(id=tag_id)
+    if placard.retired_at:
+        raise PairingConflict(f'{placard.short_code} is out of service.')
     if tag.placard_id == placard.id:
         return tag, placard
 
@@ -84,6 +86,7 @@ def unpair(placard, user):
         _clear(tag, user)
 
 
-def record_nfc_tap(placard_id):
-    """A phone tapped this placard's chip. Counts taps on unassigned placards too."""
-    Placard.objects.filter(id=placard_id).update(last_nfc_at=timezone.now())
+def record_use(placard_id, via):
+    """A phone tapped this placard's chip ('nfc') or scanned its code ('qr'), assigned or not."""
+    field = 'last_nfc_at' if via == 'nfc' else 'last_qr_at'
+    Placard.objects.filter(id=placard_id).update(**{field: timezone.now()})

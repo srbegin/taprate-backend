@@ -10,7 +10,7 @@ from django.utils import timezone
 from django.core.cache import cache
 
 from ..permissions import HasActiveAccess
-from ..pairing import record_nfc_tap
+from ..pairing import record_use
 from ..products import CLEANPULSE, get_product
 from ..models import NfcTag, Location
 
@@ -50,6 +50,7 @@ class NfcTagView(APIView):
             'location_id': str(location_id) if location_id else None,
             'product':     tag.product or None,
             'placard_id':  str(placard.id) if placard else None,
+            'retired':     bool(placard and placard.retired_at),
         })
 
     def post(self, request, tag_id):
@@ -125,7 +126,10 @@ class TagSessionView(APIView):
         tag = get_object_or_404(NfcTag.objects.select_related('placard__location', 'location'), id=tag_id)
 
         if tag.placard_id:
-            record_nfc_tap(tag.placard_id)
+            record_use(tag.placard_id, 'nfc')
+            if tag.placard.retired_at:
+                return Response({'detail': 'This display is no longer in service.', 'code': 'retired'},
+                                status=status.HTTP_410_GONE)
 
         # Paired tags follow their placard; others link straight to a location.
         location = tag.placard.location if tag.placard else tag.location

@@ -361,8 +361,22 @@ class Placard(models.Model):
                        'Location', null=True, blank=True, on_delete=models.SET_NULL, related_name='placards'
                    )
     claimed_at   = models.DateTimeField(null=True, blank=True)
+    # Where in the restroom: "Exit", "Stall 2", or the business's own words.
+    position     = models.CharField(max_length=40, blank=True)
     # Last tap of its chip, assigned or not. Cleared when its tag changes (see pairing.py).
     last_nfc_at  = models.DateTimeField(null=True, blank=True)
+    last_qr_at   = models.DateTimeField(null=True, blank=True)
+
+    # Lifecycle — changed only by displays.py. A retired placard keeps its business
+    # and restroom (so it can be replaced or put back) but opens nothing.
+    PROBLEMS = [('missing', 'Missing'), ('damaged', 'Damaged')]
+    retired_at          = models.DateTimeField(null=True, blank=True, db_index=True)
+    problem             = models.CharField(max_length=10, choices=PROBLEMS, blank=True)
+    problem_at          = models.DateTimeField(null=True, blank=True)
+    replacement_sent_at = models.DateTimeField(null=True, blank=True)
+    replaced_by         = models.ForeignKey(
+                              'self', null=True, blank=True, on_delete=models.SET_NULL, related_name='replaces'
+                          )
     created_at   = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -374,6 +388,10 @@ class Placard(models.Model):
     @property
     def is_claimed(self):
         return self.location_id is not None
+
+    @property
+    def last_used_at(self):
+        return max(filter(None, (self.last_nfc_at, self.last_qr_at)), default=None)
 
     @staticmethod
     def new_short_code(product):
@@ -493,6 +511,8 @@ class SurveyResponse(models.Model):
                            on_delete=models.SET_NULL, related_name='responses'
                        )
     via              = models.CharField(max_length=3, blank=True, choices=[('qr', 'QR'), ('nfc', 'NFC')])
+    # The placard's position at the time; placards move and get relabelled.
+    position         = models.CharField(max_length=40, blank=True)
     # Null for answers to 'issues' questions — see ResponseIssue.
     rating           = models.IntegerField(choices=[(i, str(i)) for i in range(1, 6)], null=True, blank=True)
     comment          = models.TextField(blank=True)

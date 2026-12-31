@@ -254,6 +254,7 @@ class SurveyResponseView(APIView):
                 question=question,
                 placard=placard,
                 via=via,
+                position=placard.position if placard else '',
                 rating=rating,
                 is_test=is_test,
                 # Standard feedback fields — only on first response
