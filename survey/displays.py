@@ -45,11 +45,11 @@ def clean_position(value):
     return ' '.join(str(value or '').split())[:Placard._meta.get_field('position').max_length]
 
 
-STEP_FIELDS = ['ask_rating', 'ask_issues']
+STEP_FIELDS = ['ask_rating', 'ask_issues', 'ask_comments']
 
 
 def set_steps(placard, data):
-    """Apply any ask_rating / ask_issues in `data` (unsaved). ValueError if none would be left on."""
+    """Apply any STEP_FIELDS in `data` (unsaved). ValueError if neither the rating nor the issues would be left on."""
     for field in STEP_FIELDS:
         if field in data:
             if not isinstance(data[field], bool):

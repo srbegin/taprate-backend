@@ -1270,6 +1270,43 @@ class PlacardStepsAndAlertTests(TestCase):
         new.refresh_from_db()
         self.assertEqual((new.position, new.ask_rating, new.ask_issues), ('', True, True))
 
+    def test_comments_are_off_until_switched_on_for_a_placard(self, issue_mail, rating_mail):
+        asks = lambda token: self.load(token)['survey']['comments_enabled']
+        Survey.objects.filter(id=self.location.survey_id).update(comments_enabled=True)   # no say in Cleanpulse
+        self.assertFalse(asks(self.scan(self.room)))
+        self.assertTrue(self.patch(self.stall3, ask_comments=True).data['ask_comments'])
+        self.assertTrue(asks(self.scan(self.stall3)))
+        self.assertTrue(asks(APIClient().post(f'/api/tags/{self.tag.id}/session/').data['token']))
+        self.assertFalse(asks(self.scan(self.room)))
+        # Comments alone aren't enough to ask
+        self.assertEqual(self.patch(self.stall3, ask_issues=False).status_code, 400)
+        # Previews: one placard shows its own steps, the survey itself shows all of them
+        client, url = api(self.user, CLEANPULSE), f'/api/dashboard/locations/{self.location.id}/preview/'
+        self.assertTrue(asks(client.post(url).data['token']))
+        self.assertFalse(asks(client.post(url, {'placard_id': str(self.room.id)}, format='json').data['token']))
+        # Moving with new settings in one go
+        res = self.claim(self.stall3, location_name='Annex', position='Stall 3', ask_comments=False)
+        self.stall3.refresh_from_db()
+        self.assertEqual((res.status_code, self.stall3.position, self.stall3.ask_comments), (200, 'Stall 3', False))
+        # Replacing and releasing
+        self.patch(self.room, ask_comments=True)
+        new = Placard.objects.create(short_code='CP-DDDD')
+        self.claim(new, replaces=str(self.room.id))
+        new.refresh_from_db()
+        self.assertTrue(new.ask_comments)
+        api(make_staff()).post(f'/api/admin/placards/{new.id}/release/')
+        new.refresh_from_db()
+        self.assertFalse(new.ask_comments)
+
+    def test_taprate_comments_still_come_from_the_survey(self, issue_mail, rating_mail):
+        org = make_org(name='Shop', taprate=trial())
+        survey = Survey.objects.create(organization=org, name='S', product='taprate', comments_enabled=True)
+        loc = Location.objects.create(organization=org, name='Desk', survey=survey)
+        for on in (True, False):
+            Survey.objects.filter(id=survey.id).update(comments_enabled=on)
+            token = APIClient().post(f'/api/survey/location/{loc.id}/session/').data['token']
+            self.assertEqual(self.load(token)['survey']['comments_enabled'], on)
+
     def test_a_survey_is_never_empty(self, issue_mail, rating_mail):
         Question.objects.filter(id=self.issues_q.id).update(active=False)
         self.assertEqual(self.steps(self.scan(self.stall1)), ['rating'])

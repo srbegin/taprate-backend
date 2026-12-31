@@ -147,7 +147,8 @@ class PublicSurveyDetailView(APIView):
         placard = _session_placard(session_data)
         serializer = SurveyPublicSerializer(
             location.survey,
-            context={'request': request, 'location': location, 'placard': placard},
+            context={'request': request, 'location': location, 'placard': placard,
+                     'preview': session_data.get('source') == 'preview'},
         )
         return Response({
             'location_id':   str(location.id),

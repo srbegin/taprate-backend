@@ -5,7 +5,7 @@ from django.utils.text import slugify
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from .models import Organization, Incentive, IncentiveWin, IssueOption, Survey, Question, SurveyResponse, Location
-from .products import DEFAULT_PRODUCT, get_brand, get_product as request_product
+from .products import CLEANPULSE, DEFAULT_PRODUCT, get_brand, get_product as request_product
 
 User = get_user_model()
 
@@ -243,6 +243,7 @@ class QuestionPublicSerializer(serializers.ModelSerializer):
 class SurveyPublicSerializer(serializers.ModelSerializer):
     """Full survey as returned by the public NFC tap endpoint."""
     questions     = serializers.SerializerMethodField()   # active questions only
+    comments_enabled = serializers.SerializerMethodField()
     brand_color   = serializers.CharField(source='organization.brand_color', read_only=True)
     org_name      = serializers.CharField(source='organization.name', read_only=True)
     logo_url      = serializers.CharField(source='organization.logo_url', read_only=True)
@@ -261,6 +262,13 @@ class SurveyPublicSerializer(serializers.ModelSerializer):
             'recovery_message', 'recovery_coupon_text',
             'questions',
         ]
+
+    def get_comments_enabled(self, obj):
+        if obj.product != CLEANPULSE:
+            return obj.comments_enabled
+        # Cleanpulse: each placard's own switch. A preview of the survey itself shows every step.
+        placard = self.context.get('placard')
+        return placard.ask_comments if placard else bool(self.context.get('preview'))
 
     def get_questions(self, obj):
         questions = list(obj.questions.filter(active=True).prefetch_related('options'))

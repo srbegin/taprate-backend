@@ -99,6 +99,7 @@ def _admin(placard):
         'position':      placard.position,
         'ask_rating':    placard.ask_rating,
         'ask_issues':    placard.ask_issues,
+        'ask_comments':  placard.ask_comments,
         'retired_at':    placard.retired_at,
         'problem':       placard.problem,
         'problem_at':    placard.problem_at,
@@ -245,8 +246,8 @@ class PlacardClaimView(APIView):
       { "location_name": "Men's Room" } create a location (default survey), or
       { "replaces": "<uuid>" }          take over another placard's location, stall and steps,
                                         and retire that one
-    Optional: "position" = which stall (blank = whole room); "ask_rating" / "ask_issues"
-    = the survey steps it opens (at least one).
+    Optional: "position" = which stall (blank = whole room); "ask_rating" / "ask_issues" /
+    "ask_comments" = the survey steps it opens (at least the rating or the issues).
 
     Re-claiming a placard the org already owns moves it to the new location, and
     clears its position unless a new one is sent.
@@ -310,7 +311,8 @@ class PlacardClaimView(APIView):
             now = timezone.now()
             if old:
                 placard.position = old.position
-                placard.ask_rating, placard.ask_issues = old.ask_rating, old.ask_issues
+                for field in STEP_FIELDS:
+                    setattr(placard, field, getattr(old, field))
             else:
                 set_steps(placard, request.data)
                 if 'position' in request.data:
@@ -347,6 +349,7 @@ def _business(p):
         'position':     p.position,
         'ask_rating':   p.ask_rating,
         'ask_issues':   p.ask_issues,
+        'ask_comments': p.ask_comments,
         'claimed_at':   p.claimed_at,
         'last_used_at': p.last_used_at,
         'retired_at':   p.retired_at,
@@ -375,7 +378,7 @@ class BusinessPlacardListView(APIView):
 
 class BusinessPlacardView(APIView):
     """
-    PATCH dashboard/placards/<id>/           { "position": "Stall 2", "ask_rating": false, "ask_issues": true }
+    PATCH dashboard/placards/<id>/           { "position": "Stall 2", "ask_rating": false, "ask_issues": true, "ask_comments": false }
     POST  dashboard/placards/<id>/report/    { "problem": "missing" | "damaged" }
     POST  dashboard/placards/<id>/restore/   it turned up / it's fine
     """
@@ -659,6 +662,7 @@ class AdminPlacardActionView(APIView):
             placard.problem_at   = placard.replacement_sent_at = None
             placard.position     = placard.problem = ''
             placard.ask_rating   = placard.ask_issues = True
+            placard.ask_comments = False
             placard.save(update_fields=['organization', 'location', 'claimed_at', 'position', *STEP_FIELDS,
                                         'problem', 'problem_at', 'replacement_sent_at'])
             NfcTag.objects.filter(placard=placard).update(organization=None, claimed_at=None)

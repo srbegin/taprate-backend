@@ -366,9 +366,10 @@ class Placard(models.Model):
     claimed_at   = models.DateTimeField(null=True, blank=True)
     # Which stall it's in ("Stall 2", "Accessible stall"). Blank = the whole room.
     position     = models.CharField(max_length=40, blank=True)
-    # Which survey steps it opens; at least one (see displays.set_steps).
+    # Which survey steps it opens; at least the rating or the issues (see displays.set_steps).
     ask_rating   = models.BooleanField(default=True)
     ask_issues   = models.BooleanField(default=True)
+    ask_comments = models.BooleanField(default=False)
     # Last tap of its chip, assigned or not. Cleared when its tag changes (see pairing.py).
     last_nfc_at  = models.DateTimeField(null=True, blank=True)
     last_qr_at   = models.DateTimeField(null=True, blank=True)
