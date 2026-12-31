@@ -135,6 +135,7 @@ REST_FRAMEWORK = {
     ),
     'DEFAULT_THROTTLE_RATES': {
         'login':          '5/min',
+        'login_account':  '10/min',
         'password_reset': '3/min',
     },
 }

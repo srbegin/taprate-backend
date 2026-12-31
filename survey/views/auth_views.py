@@ -1,25 +1,51 @@
+import hashlib
+
 from django.contrib.auth import authenticate
 from django.contrib.auth.tokens import PasswordResetTokenGenerator
+from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.throttling import AnonRateThrottle
+from rest_framework.throttling import AnonRateThrottle, SimpleRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from ..serializers import RegisterSerializer, UserSerializer
 from ..products import get_brand, get_product
+from .tag_views import _get_client_ip
 
 
 # ── Throttle classes ───────────────────────────────────────────────────────────
 
 class LoginRateThrottle(AnonRateThrottle):
-    """5 attempts per minute per IP on the login endpoint."""
+    """
+    5 attempts per minute per IP on the login endpoint. Sign-ins arrive through
+    the web apps' servers, which put the person's own IP first in X-Forwarded-For.
+    """
     scope = 'login'
+
+    def get_ident(self, request):
+        return _get_client_ip(request)
+
+
+class LoginAccountThrottle(SimpleRateThrottle):
+    """
+    10 attempts per minute per email. The IP limit alone can be dodged by calling
+    the API directly with a made-up X-Forwarded-For.
+    """
+    scope = 'login_account'
+
+    def get_cache_key(self, request, view):
+        email = str(request.data.get('email', '')).strip().lower()
+        if not email:
+            return None
+        ident = hashlib.sha256(email.encode()).hexdigest()
+        return self.cache_format % {'scope': self.scope, 'ident': ident}
 
 
 class PasswordResetRateThrottle(AnonRateThrottle):
@@ -36,6 +62,24 @@ def _token_pair(user):
         'access': str(refresh.access_token),
         'refresh': str(refresh),
     }
+
+
+def _end_sessions(user, keep=None):
+    """
+    Blacklist the user's refresh tokens, signing out every device once its access
+    token runs out (60 min at most). keep: a refresh token to leave working.
+    """
+    tokens = OutstandingToken.objects.filter(
+        user=user, expires_at__gt=timezone.now(), blacklistedtoken__isnull=True,
+    )
+    if keep:
+        try:
+            tokens = tokens.exclude(jti=RefreshToken(keep)['jti'])
+        except TokenError:
+            pass
+    BlacklistedToken.objects.bulk_create(
+        [BlacklistedToken(token=t) for t in tokens], ignore_conflicts=True,
+    )
 
 
 # ── Auth views ─────────────────────────────────────────────────────────────────
@@ -72,7 +116,7 @@ class MeView(APIView):
 
 class LoginView(APIView):
     permission_classes = [AllowAny]
-    throttle_classes   = [LoginRateThrottle]
+    throttle_classes   = [LoginRateThrottle, LoginAccountThrottle]
 
     def post(self, request):
         email    = request.data.get('email', '').lower()
@@ -119,6 +163,10 @@ class LogoutView(APIView):
 
 
 class ChangePasswordView(APIView):
+    """
+    POST { current_password, new_password, refresh? } — signs out every other
+    device. refresh is this device's token, which stays valid.
+    """
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
@@ -145,6 +193,7 @@ class ChangePasswordView(APIView):
 
         user.set_password(new_pw)
         user.save()
+        _end_sessions(user, keep=request.data.get('refresh'))
         return Response({'detail': 'Password updated successfully.'})
 
 
@@ -243,4 +292,5 @@ class PasswordResetConfirmView(APIView):
 
         user.set_password(new_password)
         user.save()
+        _end_sessions(user)
         return Response({'detail': 'Password reset successfully. You can now sign in.'})

@@ -168,6 +168,55 @@ class ProductScopingTests(TestCase):
         sync.assert_called_once_with(self.org, CLEANPULSE)
 
 
+# ── Sessions and sign-in limits ──────────────────────────────────────────────
+
+class SessionTests(TestCase):
+
+    PASSWORD = 'local-test-pw-1234'
+
+    def setUp(self):
+        cache.clear()
+        self.user = make_user(make_org(cleanpulse=trial()))
+
+    def login(self, ip='203.0.113.1', email='owner@example.com', password=PASSWORD):
+        return APIClient().post('/api/auth/login/', {'email': email, 'password': password},
+                                format='json', HTTP_X_FORWARDED_FOR=f'{ip}, 198.51.100.9')
+
+    def refresh(self, token):
+        return APIClient().post('/api/auth/token/refresh/', {'refresh': token}, format='json').status_code
+
+    def test_password_change_signs_out_other_devices_only(self):
+        other, mine = (self.login().data['tokens'] for _ in range(2))
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {mine['access']}")
+        body = {'current_password': self.PASSWORD, 'new_password': 'another-test-pw-1', 'refresh': mine['refresh']}
+        self.assertEqual(client.post('/api/auth/change-password/', body, format='json').status_code, 200)
+        self.assertEqual((self.refresh(mine['refresh']), self.refresh(other['refresh'])), (200, 401))
+
+    def test_password_reset_signs_out_every_device(self):
+        from django.contrib.auth.tokens import PasswordResetTokenGenerator
+        from django.utils.encoding import force_bytes
+        from django.utils.http import urlsafe_base64_encode
+        token = self.login().data['tokens']['refresh']
+        res = APIClient().post('/api/auth/password-reset/confirm/', {
+            'uid': urlsafe_base64_encode(force_bytes(self.user.pk)),
+            'token': PasswordResetTokenGenerator().make_token(self.user),
+            'new_password': 'another-test-pw-1',
+        }, format='json')
+        self.assertEqual((res.status_code, self.refresh(token)), (200, 401))
+
+    def test_login_limit_is_per_person_not_per_web_server(self):
+        for _ in range(5):
+            self.login(ip='203.0.113.1', email='someone@example.com', password='x')
+        self.assertEqual(self.login(ip='203.0.113.1').status_code, 429)
+        self.assertEqual(self.login(ip='203.0.113.2').status_code, 200)
+
+    def test_login_limit_per_account_ignores_the_ip(self):
+        for i in range(10):
+            self.assertEqual(self.login(ip=f'203.0.113.{i}', password='wrong').status_code, 401)
+        self.assertEqual(self.login(ip='203.0.113.99').status_code, 429)
+
+
 # ── Registration, trials, /auth/me ───────────────────────────────────────────
 
 class RegistrationAndTrialTests(TestCase):
