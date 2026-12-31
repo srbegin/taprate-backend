@@ -22,17 +22,17 @@ class NfcTagAdmin(admin.ModelAdmin):
     Links are read-only here: pair on a phone (tap the tag, then scan or type the
     code) so every change goes through pairing.py and is logged.
     """
-    list_display    = ['id', 'product', 'placard', 'location', 'created_at']
-    list_filter     = ['product']
-    search_fields   = ['id', 'placard__short_code']
-    readonly_fields = ['id', 'placard', 'location', 'organization', 'claimed_at', 'created_at']
+    list_display    = ['id', 'kind', 'chip_uid', 'product', 'placard', 'location', 'created_at']
+    list_filter     = ['kind', 'product']
+    search_fields   = ['id', 'chip_uid', 'placard__short_code']
+    readonly_fields = ['id', 'kind', 'chip_uid', 'placard', 'location', 'organization', 'claimed_at', 'created_at']
 
 
 @admin.register(PairingLog)
 class PairingLogAdmin(admin.ModelAdmin):
-    list_display  = ['created_at', 'action', 'short_code', 'tag_uid', 'user']
+    list_display  = ['created_at', 'action', 'short_code', 'tag_uid', 'chip_uid', 'user']
     list_filter   = ['action']
-    search_fields = ['short_code', 'tag_uid']
+    search_fields = ['short_code', 'tag_uid', 'chip_uid']
 
     def has_add_permission(self, request):
         return False

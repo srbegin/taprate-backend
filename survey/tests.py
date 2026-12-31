@@ -871,6 +871,162 @@ class PlacardPairingTests(TestCase):
                                          format='json').status_code, 403)
 
 
+class ChipImportTests(TestCase):
+    """Recording the UID of each chip encoded in-house (admin/placard-batches/<id>/chips/)."""
+    A, B, C = '04A22B9C6F6180', '04A22B9C6F6181', '04A22B9C6F6182'
+
+    def setUp(self):
+        cache.clear()
+        self.staff = make_staff()
+        self.org   = make_org(cleanpulse=trial())
+        self.batch = PlacardBatch.objects.create(quantity=3, form_factor='decal')
+        self.p1, self.p2, self.p3 = (Placard.objects.create(short_code=c, batch=self.batch)
+                                     for c in ('CP-AAAA', 'CP-BBBB', 'CP-CCCC'))
+
+    def send(self, *lines, header='short_code,uid', status=200, **body):
+        res = api(self.staff).post(f'/api/admin/placard-batches/{self.batch.id}/chips/',
+                                   {'csv': '\n'.join([header, *lines]), 'save': True, **body}, format='json')
+        self.assertEqual(res.status_code, status, res.data)
+        return res.data
+
+    def uids(self):
+        return dict(NfcTag.objects.filter(kind='inline').values_list('placard__short_code', 'chip_uid'))
+
+    def problems(self, data):
+        return [(p['line'], p['short_code']) for p in data['problems']]
+
+    def test_preview_saves_nothing(self):
+        data = self.send(f'CP-AAAA,{self.A}', 'CP-BBBB,', save=False)
+        self.assertEqual((data['saved'], data['counts']['new'], data['counts']['blank']), (False, 1, 1))
+        self.assertEqual(self.uids(), {})
+
+    def test_import_and_reimport(self):
+        rows = [f'cp aaaa,{self.A}', 'CP-BBBB,04:a2:2b:9c:6f:61:81', 'CP-CCCC,']
+        self.assertEqual(self.send(*rows)['counts'], {'new': 2, 'same': 0, 'replaced': 0, 'blank': 1, 'error': 0})
+        self.assertEqual(self.uids(), {'CP-AAAA': self.A, 'CP-BBBB': self.B})
+        retired = Placard.objects.get(id=self.p1.id)
+        api(self.staff).post(f'/api/admin/placards/{retired.id}/retire/')
+        self.assertEqual(self.send(*rows)['counts'], {'new': 0, 'same': 2, 'replaced': 0, 'blank': 1, 'error': 0})
+        self.assertEqual(sorted(PairingLog.objects.values_list('action', 'short_code', 'chip_uid')),
+                         [('paired', 'CP-AAAA', self.A), ('paired', 'CP-BBBB', self.B)])
+
+    def test_copy_of_the_print_csv_with_a_uid_column(self):
+        export = api(self.staff).get(f'/api/admin/placard-batches/{self.batch.id}/export.csv').content.decode().splitlines()
+        self.send(f'{export[1]},{self.A}', header=f'\ufeff{export[0]},UID')
+        self.assertEqual(self.uids(), {'CP-AAAA': self.A})
+
+    def test_matches_by_link_in_any_column_and_other_separators(self):
+        self.send(f'1\t{self.A}\thttps://cleanpulse.app/p/{self.p2.id}?via=nfc', header='#\tTag UID\tRecord 1')
+        self.assertEqual(self.uids(), {'CP-BBBB': self.A})
+
+    def test_code_and_link_must_agree(self):
+        data = self.send(f'CP-AAAA,https://cleanpulse.app/p/{self.p2.id},{self.A}', header='short_code,url,uid')
+        self.assertEqual((self.problems(data), self.uids()), ([(2, 'CP-AAAA')], {}))
+
+    def test_bad_rows_are_listed_and_good_ones_saved(self):
+        other = Placard.objects.create(short_code='CP-ZZZZ', batch=PlacardBatch.objects.create(quantity=1))
+        data = self.send(f'CP-AAAA,{self.A}', f'{other.short_code},{self.B}', 'CP-BBBB,80616F9C2BA204',
+                         'CP-CCCC,4.12346E+12', f',{self.C}')
+        self.assertEqual(self.problems(data), [(3, 'CP-ZZZZ'), (4, 'CP-BBBB'), (5, 'CP-CCCC'), (6, '')])
+        self.assertIn('as text', data['problems'][2]['detail'])
+        self.assertEqual(self.uids(), {'CP-AAAA': self.A})
+
+    def test_repeats_in_the_file_are_rejected(self):
+        data = self.send(f'CP-AAAA,{self.A}', f'CP-AAAA,{self.B}', f'CP-BBBB,{self.C}', f'CP-CCCC,{self.C}')
+        self.assertEqual((data['counts']['error'], self.uids()), (4, {}))
+
+    def test_unreadable_files(self):
+        self.send(f'CP-AAAA,{self.A}', header='short_code,serial', status=400)
+        self.send(header='short_code,uid', status=400)
+        self.send(header='PK\x03\x04', status=400)
+        self.send(csv=None, status=400)
+
+    def test_replacing_needs_asking_for(self):
+        self.send(f'CP-AAAA,{self.A}')
+        self.assertEqual(self.problems(self.send(f'CP-AAAA,{self.B}')), [(2, 'CP-AAAA')])
+        self.assertEqual(self.problems(self.send(f'CP-BBBB,{self.A}', replace=True)), [(2, 'CP-BBBB')])
+        self.assertEqual(self.uids(), {'CP-AAAA': self.A})
+        self.assertEqual(self.send(f'CP-AAAA,{self.B}', replace=True)['counts']['replaced'], 1)
+        self.assertEqual(self.uids(), {'CP-AAAA': self.B})
+        self.assertIn(('unpaired', self.A), PairingLog.objects.values_list('action', 'chip_uid'))
+
+    def test_a_log_that_slipped_a_row_can_be_corrected(self):
+        self.send(f'CP-AAAA,{self.A}', f'CP-BBBB,{self.B}')
+        self.assertEqual(self.send(f'CP-AAAA,{self.B}', f'CP-BBBB,{self.C}', f'CP-CCCC,{self.A}', replace=True)['counts'],
+                         {'new': 1, 'same': 0, 'replaced': 2, 'blank': 0, 'error': 0})
+        self.assertEqual(self.uids(), {'CP-AAAA': self.B, 'CP-BBBB': self.C, 'CP-CCCC': self.A})
+
+    def test_one_rejected_row_blocks_the_rows_that_need_its_uid(self):
+        self.send(f'CP-AAAA,{self.A}', f'CP-BBBB,{self.B}')
+        api(self.staff).post(f'/api/admin/placards/{self.p2.id}/retire/')
+        data = self.send(f'CP-AAAA,{self.B}', f'CP-BBBB,{self.C}', f'CP-CCCC,{self.A}', replace=True)
+        self.assertEqual((data['counts']['error'], self.uids()), (3, {'CP-AAAA': self.A, 'CP-BBBB': self.B}))
+
+    def test_seritag_and_retired_placards_are_left_alone(self):
+        tag = NfcTag.objects.create(product='cleanpulse', placard=self.p1)
+        api(self.staff).post(f'/api/admin/placards/{self.p2.id}/retire/')
+        data = self.send(f'CP-AAAA,{self.A}', f'CP-BBBB,{self.B}', replace=True)
+        self.assertEqual(self.problems(data), [(2, 'CP-AAAA'), (3, 'CP-BBBB')])
+        self.assertEqual(NfcTag.objects.get(placard=self.p1), tag)
+
+    def test_what_staff_and_the_business_see(self):
+        room = Location.objects.create(organization=self.org, name='Restroom', product=CLEANPULSE)
+        Placard.objects.filter(id=self.p1.id).update(organization=self.org, location=room, claimed_at=timezone.now())
+        owner   = make_user(self.org)
+        has_nfc = lambda: api(owner, CLEANPULSE).get('/api/dashboard/placards/').data['items'][0]['has_nfc']
+        self.assertFalse(has_nfc())
+        self.send(f'CP-AAAA,{self.A}')
+        self.assertTrue(has_nfc())                                       # before its first tap
+
+        APIClient().post(f'/api/placards/{self.p2.id}/tap/')             # checked before its UID was imported
+        self.send(f'CP-BBBB,{self.B}')
+        row = api(self.staff).get(f'/api/admin/placards/{self.p2.id}/').data
+        self.assertEqual((row['tag_type'], row['chip_uid'], row['nfc_tag_id']), ('inline', self.B, None))
+        self.assertIsNotNone(row['last_nfc_at'])
+
+        batch = api(self.staff).get('/api/admin/placard-batches/').data['items'][0]
+        self.assertEqual((batch['paired'], batch['form_factor']), (2, 'decal'))
+        audit = api(self.staff).get(f'/api/admin/placard-batches/{self.batch.id}/audit.csv').content.decode()
+        self.assertIn(f'{self.A},decal', audit)
+        # Tag lists and counts stay about Seritag tags
+        self.assertEqual(api(self.staff).get('/api/admin/tags/').data['items'], [])
+        self.assertEqual(api(self.staff).get('/api/admin/overview/').data['tags_total'], 0)
+        self.assertEqual(api(self.staff).get(f'/api/admin/orgs/{self.org.id}/').data['stats']['tags'], 0)
+
+    def test_inline_chip_cannot_be_unpaired_or_moved(self):
+        self.send(f'CP-AAAA,{self.A}')
+        chip = NfcTag.objects.get()
+        self.assertEqual(api(self.staff).post(f'/api/admin/placards/{self.p1.id}/unpair/').status_code, 409)
+        res = api(self.staff).post('/api/admin/pairing/', {'tag_id': str(chip.id), 'code': 'CP-BBBB', 'repair': True}, format='json')
+        self.assertEqual((res.status_code, res.data['can_repair']), (409, False))
+        self.assertEqual(self.uids(), {'CP-AAAA': self.A})
+
+    def test_seritag_can_take_over_from_a_dead_chip(self):
+        self.send(f'CP-AAAA,{self.A}')
+        tag  = NfcTag.objects.create(product='cleanpulse')
+        body = {'tag_id': str(tag.id), 'code': 'CP-AAAA'}
+        res  = api(self.staff).post('/api/admin/pairing/', body, format='json')
+        self.assertEqual((res.status_code, res.data['can_repair']), (409, True))
+        res = api(self.staff).post('/api/admin/pairing/', {**body, 'repair': True}, format='json')
+        self.assertEqual((res.data['placard']['tag_type'], res.data['placard']['nfc_tag_id']), ('seritag', str(tag.id)))
+        self.assertEqual(self.uids(), {})
+
+    def test_form_factor(self):
+        create = lambda **body: api(self.staff).post('/api/admin/placard-batches/', {'quantity': 1, **body}, format='json')
+        self.assertEqual(create(form_factor='poster').status_code, 400)
+        batch = PlacardBatch.objects.get(id=create(form_factor='decal').data['id'])
+        self.assertEqual(batch.form_factor, 'decal')
+        url = f'/api/admin/placard-batches/{batch.id}/'
+        self.assertEqual(api(self.staff).patch(url, {'form_factor': 'poster'}, format='json').status_code, 400)
+        self.assertEqual(api(self.staff).patch(url, {'form_factor': 'placard'}, format='json').data['form_factor'], 'placard')
+
+    def test_staff_only(self):
+        owner = api(make_user(self.org))
+        base  = f'/api/admin/placard-batches/{self.batch.id}/'
+        self.assertEqual(owner.post(base + 'chips/', {'csv': 'uid'}, format='json').status_code, 403)
+        self.assertEqual(owner.patch(base, {'form_factor': 'decal'}, format='json').status_code, 403)
+
+
 class StaffHardwareListTests(TestCase):
     """Paired tags follow their placard in every staff list, however they were linked."""
 

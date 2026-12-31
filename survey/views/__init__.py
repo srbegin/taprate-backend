@@ -36,6 +36,7 @@ from .survey_views import PublicSurveyDetailView, SurveyResponseView, QrSessionV
 from .placard_views import (
     PlacardDetailView, PlacardSessionView, PlacardTapView, PlacardByCodeView, PlacardClaimView,
     BusinessPlacardListView, BusinessPlacardView, PlacardCheckView,
-    AdminPlacardBatchListView, AdminPlacardBatchExportView, AdminPlacardListView,
+    AdminPlacardBatchListView, AdminPlacardBatchView, AdminPlacardBatchChipsView,
+    AdminPlacardBatchExportView, AdminPlacardListView,
     AdminPlacardDetailView, AdminPlacardActionView, AdminPairingView,
 )

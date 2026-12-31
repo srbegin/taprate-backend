@@ -12,7 +12,7 @@ Business (signed in):
   GET  dashboard/placards/, PATCH dashboard/placards/<id>/ (stall, steps),
   POST dashboard/placards/<id>/report/ · /restore/   (see displays.py)
 Staff:
-  admin/placard-batches/ (+ export.csv, qr.zip), admin/placards/ (+ unpair,
+  admin/placard-batches/ (+ export.csv, audit.csv, qr.zip, chips = import chip UIDs), admin/placards/ (+ unpair,
   release, retire, restore, sent), admin/pairing/ (pair a placard with an NFC tag from a phone)
 """
 import csv
@@ -34,6 +34,7 @@ from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from ..chip_import import ChipFileError, read_chip_file
 from ..defaults import default_survey_for
 from ..displays import (
     DAMAGED, IN_SERVICE, MISSING, REPLACEMENT_NEEDED, STEP_FIELDS, DisplayConflict,
@@ -41,7 +42,7 @@ from ..displays import (
     set_steps,
 )
 from ..models import Location, NfcTag, Placard, PlacardBatch, User
-from ..pairing import PairingConflict, pair, record_use, tag_problem, unpair
+from ..pairing import PairingConflict, import_chips, pair, record_use, tag_problem, unpair
 from ..permissions import HasActiveAccess
 from ..products import CLEANPULSE, PRODUCTS, get_brand, get_product
 from ..utils.responses import list_response
@@ -76,20 +77,22 @@ def _conflict(error):
 def _tag_type(placard):
     """
     'seritag' = paired pre-encoded tag · 'inline' = chip encoded with the placard's own
-    URL, only known once it has been tapped · '' = neither seen.
+    URL, known from its imported UID or from a tap · '' = neither seen.
     """
     if hasattr(placard, 'nfc_tag'):
-        return 'seritag'
+        return placard.nfc_tag.kind
     return 'inline' if placard.last_nfc_at else ''
 
 
 def _admin(placard):
-    tag = getattr(placard, 'nfc_tag', None)
+    tag    = getattr(placard, 'nfc_tag', None)
+    paired = tag and tag.kind == NfcTag.SERITAG
     return {
         **_public(placard),
         'url':           placard_url(placard),
         'batch_id':      str(placard.batch_id) if placard.batch_id else None,
-        'nfc_tag_id':    str(tag.id) if tag else None,
+        'nfc_tag_id':    str(tag.id) if paired else None,   # what can be unpaired
+        'chip_uid':      tag.chip_uid if tag else None,
         'tag_type':      _tag_type(placard),
         'last_nfc_at':   placard.last_nfc_at,
         'last_qr_at':    placard.last_qr_at,
@@ -420,8 +423,17 @@ def _csv_text(value):
 
 # ── Staff: batches ────────────────────────────────────────────────────────────
 
+def _form_factor(value):
+    """'' (not set) or one of PlacardBatch.FORM_FACTORS; None if it's neither."""
+    value = value or ''
+    return value if value == '' or value in dict(PlacardBatch.FORM_FACTORS) else None
+
+
 class AdminPlacardBatchListView(APIView):
-    """GET list batches (with counts) · POST { quantity, note?, product? } create a batch."""
+    """
+    GET list batches (with counts; `paired` = has an NFC record, Seritag or chip UID)
+    POST { quantity, form_factor?, note?, product? } create a batch.
+    """
     permission_classes = [IsAdminUser]
 
     def get(self, request):
@@ -432,6 +444,7 @@ class AdminPlacardBatchListView(APIView):
                 'id':         str(batch.id),
                 'product':    batch.product,
                 'quantity':   batch.quantity,
+                'form_factor': batch.form_factor,
                 'note':       batch.note,
                 'created_at': batch.created_at,
                 'paired':     placards.filter(nfc_tag__isnull=False).count(),
@@ -452,10 +465,13 @@ class AdminPlacardBatchListView(APIView):
         product = request.data.get('product') or CLEANPULSE
         if product not in PRODUCTS:
             return Response({'detail': 'Unknown product.'}, status=status.HTTP_400_BAD_REQUEST)
+        form_factor = _form_factor(request.data.get('form_factor'))
+        if form_factor is None:
+            return Response({'detail': 'Unknown form factor.'}, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
             batch = PlacardBatch.objects.create(
-                product=product, quantity=quantity,
+                product=product, quantity=quantity, form_factor=form_factor,
                 note=(request.data.get('note') or '')[:200], created_by=request.user,
             )
             codes = set()
@@ -467,13 +483,56 @@ class AdminPlacardBatchListView(APIView):
                         status=status.HTTP_201_CREATED)
 
 
+class AdminPlacardBatchView(APIView):
+    """PATCH admin/placard-batches/<id>/ { "form_factor": "decal" | "placard" | "" }"""
+    permission_classes = [IsAdminUser]
+
+    def patch(self, request, pk):
+        batch       = get_object_or_404(PlacardBatch, id=pk)
+        form_factor = _form_factor(request.data.get('form_factor'))
+        if form_factor is None:
+            return Response({'detail': 'Unknown form factor.'}, status=status.HTTP_400_BAD_REQUEST)
+        batch.form_factor = form_factor
+        batch.save(update_fields=['form_factor'])
+        return Response({'id': str(batch.id), 'form_factor': form_factor})
+
+
+class AdminPlacardBatchChipsView(APIView):
+    """
+    POST admin/placard-batches/<id>/chips/  { "csv": "<file text>", "replace": false, "save": false }
+    Record each chip's UID (see chip_import, pairing.import_chips). Without `save` it only
+    reports what would happen. Rows with problems are left out; the rest are saved.
+    """
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, pk):
+        batch = get_object_or_404(PlacardBatch, id=pk)
+        text  = request.data.get('csv')
+        save  = request.data.get('save') is True
+        try:
+            rows = read_chip_file(text if isinstance(text, str) else '')
+        except ChipFileError as e:
+            return Response({'detail': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        rows = import_chips(batch, rows, request.user, replace=request.data.get('replace') is True, save=save)
+
+        counts = {key: 0 for key in ('new', 'same', 'replaced', 'blank', 'error')}
+        for row in rows:
+            counts[row['status']] += 1
+        return Response({
+            'saved':    save,
+            'counts':   counts,
+            'problems': [{'line': r['line'], 'short_code': r['short_code'], 'uid': r['uid'], 'detail': r['error']}
+                         for r in rows if r['status'] == 'error'],
+        })
+
+
 class AdminPlacardBatchExportView(APIView):
     """
     GET admin/placard-batches/<id>/export.csv — url,short_code,nfc_url per placard. The printer
                                                 generates each QR from column A and prints column B
                                                 beside it; nfc_url (QR URL + ?via=nfc) is what the
                                                 chip gets encoded with in-house.
-    GET admin/placard-batches/<id>/audit.csv  — tag and last tap per placard, for checking stock
+    GET admin/placard-batches/<id>/audit.csv  — tag, chip UID and last tap per placard, for checking stock
     GET admin/placard-batches/<id>/qr.zip     — one QR SVG per placard, named by short code
     """
     permission_classes = [IsAdminUser]
@@ -498,7 +557,8 @@ class AdminPlacardBatchExportView(APIView):
             buf = io.StringIO()
             writer = csv.writer(buf)
             writer.writerow(['short_code', 'tag_type', 'nfc_tag_id', 'last_nfc_at', 'business', 'location',
-                             'position', 'last_qr_at', 'retired_at', 'problem', 'replaced_by'])
+                             'position', 'last_qr_at', 'retired_at', 'problem', 'replaced_by', 'chip_uid',
+                             'form_factor'])
             for p in placards:
                 row = _admin(p)
                 writer.writerow([
@@ -507,7 +567,7 @@ class AdminPlacardBatchExportView(APIView):
                     _csv_text(row['org_name']), _csv_text(row['location_name']), _csv_text(p.position),
                     p.last_qr_at.isoformat(timespec='seconds') if p.last_qr_at else '',
                     p.retired_at.isoformat(timespec='seconds') if p.retired_at else '',
-                    p.problem, row['replaced_by'] or '',
+                    p.problem, row['replaced_by'] or '', row['chip_uid'] or '', batch.form_factor,
                 ])
             response = HttpResponse(buf.getvalue(), content_type='text/csv')
             response['Content-Disposition'] = f'attachment; filename="placard-audit-{stamp}-{batch.product}.csv"'
@@ -532,6 +592,7 @@ class AdminPlacardListView(APIView):
     """
     GET admin/placards/?org=<id>&batch=<id>&paired=yes|no&tapped=yes|no&claimed=yes|no&retired=yes|no
     The filters are independent: a placard at a business is still paired.
+    paired = has an NFC record: a Seritag tag or an imported chip UID.
     ?replacement=needed → only those waiting for staff to send a new one, with the owner's email.
     """
     FILTERS = {'paired': 'nfc_tag', 'tapped': 'last_nfc_at', 'claimed': 'location', 'retired': 'retired_at'}
@@ -569,7 +630,7 @@ class AdminPlacardDetailView(APIView):
 class AdminPlacardActionView(APIView):
     """
     POST admin/placards/<id>/<action>/
-      unpair   remove its NFC tag
+      unpair   remove its Seritag tag (a chip encoded with the placard's own link can't be)
       release  take it off the business. In service → back to stock; retired → stays retired
       retire   out of service, no replacement
       restore  back in service where it was (or back to stock)
@@ -580,7 +641,10 @@ class AdminPlacardActionView(APIView):
     def post(self, request, pk, action):
         placard = get_object_or_404(Placard, id=pk)
         if action == 'unpair':
-            unpair(placard, request.user)
+            try:
+                unpair(placard, request.user)
+            except PairingConflict as e:
+                return _conflict(e)
         elif action == 'retire':
             retire(placard.id)
         elif action == 'restore':

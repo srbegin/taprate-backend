@@ -20,9 +20,15 @@ TAG_CLAIMED = Q(location__isnull=False) | Q(placard__location__isnull=False)
 TAG_ASSIGNABLE = Q(organization__isnull=True, location__isnull=True, placard__isnull=True, product__in=['', TAPRATE])
 
 
+# Staff tag lists and counts are about Seritag tags. Inline chips are part of their placard,
+# so they show in the placard lists only.
+def _seritags():
+    return NfcTag.objects.filter(kind=NfcTag.SERITAG)
+
+
 def _tags_of(org):
     """An org's tags. A paired tag belongs to whoever its placard belongs to."""
-    return NfcTag.objects.filter(
+    return _seritags().filter(
         Q(placard__organization=org) | Q(placard__isnull=True, organization=org)
     )
 
@@ -71,9 +77,9 @@ class AdminOverviewView(APIView):
             'responses_30d':     SurveyResponse.objects.filter(
                                      created_at__gte=thirty_days_ago
                                  ).count(),
-            'tags_total':        NfcTag.objects.count(),
-            'tags_claimed':      NfcTag.objects.filter(TAG_CLAIMED).count(),
-            'tags_unclaimed':    NfcTag.objects.exclude(TAG_CLAIMED).count(),
+            'tags_total':        _seritags().count(),
+            'tags_claimed':      _seritags().filter(TAG_CLAIMED).count(),
+            'tags_unclaimed':    _seritags().exclude(TAG_CLAIMED).count(),
             'placards_total':    Placard.objects.filter(IN_SERVICE).count(),
             'placards_paired':   Placard.objects.filter(IN_SERVICE, nfc_tag__isnull=False).count(),
             'placards_claimed':  Placard.objects.filter(IN_SERVICE, location__isnull=False).count(),
@@ -117,7 +123,7 @@ class AdminTagListView(APIView):
 
     def get(self, request):
         tags = (
-            NfcTag.objects
+            _seritags()
             .select_related('organization', 'location', 'placard__location', 'placard__organization')
             .order_by('-created_at')
         )

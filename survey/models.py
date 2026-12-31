@@ -326,6 +326,9 @@ class PlacardBatch(models.Model):
     """One print run of placards (the vendor gets its CSV / QR images)."""
     id         = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     product    = _product_field(default=CLEANPULSE)
+    # What was printed. A label for staff only: nothing behaves differently because of it.
+    FORM_FACTORS = [('decal', 'Decal'), ('placard', 'Placard')]
+    form_factor = models.CharField(max_length=12, choices=FORM_FACTORS, blank=True)
     quantity   = models.PositiveIntegerField()
     note       = models.CharField(max_length=200, blank=True)
     created_by = models.ForeignKey(
@@ -426,7 +429,19 @@ class Placard(models.Model):
 
 
 class NfcTag(models.Model):
+    """
+    A physical NFC chip.
+      seritag  pre-encoded with this record's id; opens whatever it is paired with
+      inline   encoded in-house (or by a supplier) with its placard's own URL. The record only
+               notes which chip that is: taps never look it up, and its id is not on the chip.
+    """
+    SERITAG, INLINE = 'seritag', 'inline'
+    KINDS = [(SERITAG, 'Seritag'), (INLINE, 'Inline')]
+
     id           = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    kind         = models.CharField(max_length=10, choices=KINDS, default=SERITAG)
+    # The chip's factory ID, 14 hex characters. Not known for Seritag tags.
+    chip_uid     = models.CharField(max_length=14, null=True, blank=True, unique=True)
     organization = models.ForeignKey(
                        # SET_NULL: tags are physical hardware; survive org deletion.
                        Organization, null=True, blank=True,
@@ -458,6 +473,7 @@ class PairingLog(models.Model):
     id         = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     action     = models.CharField(max_length=10, choices=ACTIONS)
     tag_uid    = models.UUIDField(db_index=True)
+    chip_uid   = models.CharField(max_length=14, blank=True, db_index=True)   # inline chips
     short_code = models.CharField(max_length=12, db_index=True)
     user       = models.ForeignKey('User', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -466,7 +482,7 @@ class PairingLog(models.Model):
         ordering = ['-created_at']
 
     def __str__(self):
-        return f"{self.short_code} {self.action} {self.tag_uid}"
+        return f"{self.short_code} {self.action} {self.chip_uid or self.tag_uid}"
 
 
 class Location(models.Model):
