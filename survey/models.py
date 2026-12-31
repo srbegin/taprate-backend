@@ -374,6 +374,9 @@ class Placard(models.Model):
     problem             = models.CharField(max_length=10, choices=PROBLEMS, blank=True)
     problem_at          = models.DateTimeField(null=True, blank=True)
     replacement_sent_at = models.DateTimeField(null=True, blank=True)
+    # "Is it still up?" email (displays.quiet): when we last asked, and when we may ask again.
+    quiet_email_at      = models.DateTimeField(null=True, blank=True)
+    snoozed_until       = models.DateTimeField(null=True, blank=True)
     replaced_by         = models.ForeignKey(
                               'self', null=True, blank=True, on_delete=models.SET_NULL, related_name='replaces'
                           )

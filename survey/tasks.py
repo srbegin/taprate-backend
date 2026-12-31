@@ -721,6 +721,87 @@ def send_replacement_request(self, placard_id):
 
 
 @shared_task
+def check_quiet_displays():
+    """Daily: one "is it still up?" email per business, covering all its quiet placards."""
+    from .displays import quiet
+    for org_id, product in set(quiet().values_list('organization_id', 'product')):
+        send_quiet_display_email.delay(str(org_id), product)
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=60)
+def send_quiet_display_email(self, org_id, product):
+    """
+    The links open a page with the two answers as buttons. They don't answer by
+    themselves: mail scanners open links, and that would retire working placards.
+    """
+    from django.utils import timezone
+    from .displays import CHECK_DAYS, check_token, quiet
+    from .models import Organization, Placard
+
+    org      = Organization.objects.filter(id=org_id).first()
+    placards = list(
+        quiet().filter(organization_id=org_id, product=product)
+        .select_related('location').order_by('location__name', 'position', 'short_code')
+    )
+    if not org or not placards:
+        return
+    # Same switch as alerts; and no point asking a business that can't open its dashboard
+    recipient = _alert_recipient(org)
+    if not org.alerts_enabled or not org.has_access(product) or not recipient:
+        logger.info(f'send_quiet_display_email: not sending to org {org_id}')
+        return
+
+    brand = get_brand(product)
+    items = []
+    for p in placards:
+        name = ', '.join(filter(None, [p.location.name, p.position]))
+        days = (timezone.now() - p.last_used).days
+        link = f'{brand.frontend_url}/check?token={check_token(p)}'
+        items.append((name, p.short_code, days, link))
+
+    one     = len(items) == 1
+    subject = f'Is the placard in {items[0][0]} still up?' if one else f'Are these {len(items)} placards still up?'
+    intro   = ('It was being used, but nobody has scanned or tapped it lately.' if one
+               else 'They were being used, but nobody has scanned or tapped them lately.')
+    outro   = (f'If you don’t answer, nothing changes. The links work for {CHECK_DAYS} days.')
+
+    text_body = '\n'.join(
+        [subject, '', intro, '']
+        + [f'{name} ({code}), last used {days} days ago\n  Answer: {link}\n' for name, code, days, link in items]
+        + [outro]
+    )
+    button = ('display: inline-block; text-decoration: none; font-size: 13px; font-weight: 500; '
+              'padding: 10px 18px; border-radius: 8px; margin: 0 6px 6px 0;')
+    cards = ''.join(f"""
+      <div style="background: #fafaf9; border: 1px solid #e7e5e4; border-radius: 12px; padding: 18px 20px; margin-bottom: 12px;">
+        <p style="font-size: 16px; font-weight: 600; margin: 0;">{escape(name)}</p>
+        <p style="font-size: 13px; color: #666; margin: 4px 0 14px;">{code} · last used {days} days ago</p>
+        <a href="{link}&amp;answer=yes" style="{button} background: #0f766e; color: #fff; border: 1px solid #0f766e;">Yes, it’s up</a>
+        <a href="{link}&amp;answer=gone" style="{button} background: #fff; color: #111; border: 1px solid #d6d3d1;">It’s gone</a>
+      </div>""" for name, code, days, link in items)
+    html_body = f"""
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+                max-width: 480px; margin: 0 auto; padding: 32px 24px; color: #111;">
+      <p style="font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase;
+                color: #666; margin: 0 0 24px;">{brand.name}</p>
+      <h1 style="font-size: 22px; font-weight: 600; margin: 0 0 8px;">{escape(subject)}</h1>
+      <p style="font-size: 15px; color: #555; margin: 0 0 24px;">{intro}</p>
+      {cards}
+      <p style="font-size: 12px; color: #666; margin: 24px 0 0;">{outro}</p>
+    </div>
+    """
+
+    success = _send_email(to=recipient, subject=subject, html_body=html_body, text_body=text_body, product=product)
+    if success:
+        Placard.objects.filter(id__in=[p.id for p in placards]).update(quiet_email_at=timezone.now())
+    elif success is False:
+        try:
+            raise self.retry()
+        except self.MaxRetriesExceededError:
+            logger.error(f'send_quiet_display_email: max retries exceeded for org {org_id}')
+
+
+@shared_task
 def cleanup_expired_tokens():
     """Flush expired entries from the simplejwt token_blacklist table."""
     call_command('flushexpiredtokens')

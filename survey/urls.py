@@ -16,7 +16,7 @@ from .views import (
     IncentiveListCreateView, IncentiveDetailView, IncentiveAssignView,
     RedeemValidateView, RedeemUseView,
     ContactSubmissionView,
-    PlacardDetailView, PlacardSessionView, PlacardTapView, PlacardByCodeView, PlacardClaimView, BusinessPlacardListView, BusinessPlacardView,
+    PlacardDetailView, PlacardSessionView, PlacardTapView, PlacardByCodeView, PlacardClaimView, BusinessPlacardListView, BusinessPlacardView, PlacardCheckView,
     AdminPlacardBatchListView, AdminPlacardBatchExportView, AdminPlacardListView, AdminPlacardDetailView,
     AdminPlacardActionView, AdminPairingView,
     DemoSessionView,
@@ -85,6 +85,7 @@ urlpatterns = [
     path('tags/<uuid:tag_id>/session/',     TagSessionView.as_view()),
 
     # Placards — public entry, business claim
+    path('placards/check/',                         PlacardCheckView.as_view()),
     path('placards/code/<str:code>/',               PlacardByCodeView.as_view()),
     path('placards/<uuid:pk>/',                     PlacardDetailView.as_view()),
     path('placards/<uuid:pk>/session/',             PlacardSessionView.as_view()),

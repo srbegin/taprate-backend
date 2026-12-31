@@ -6,9 +6,16 @@ replaced, put back. The only place retired_at / problem / replaced_by change.
   damaged  → keeps working; retired when its replacement is set up
   replaced → the new placard takes over the restroom and position; reports stay
              with the old one
+
+A placard that was in use and then goes quiet may be gone without anyone noticing,
+so the business is asked once by email (see quiet() and tasks.check_quiet_displays).
 """
+from datetime import timedelta
+
+from django.core import signing
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
+from django.db.models.functions import Greatest
 from django.utils import timezone
 
 from .models import Placard
@@ -20,6 +27,12 @@ IN_SERVICE = Q(retired_at__isnull=True)
 REPLACEMENT_NEEDED = Q(
     organization__isnull=False, replaced_by__isnull=True, replacement_sent_at__isnull=True,
 ) & ~Q(problem='')
+
+QUIET_AFTER  = timedelta(days=14)    # no scan or tap for this long…
+QUIET_WINDOW = timedelta(days=30)    # …after one within this long
+SNOOZE       = timedelta(days=30)    # "it's still up": ask again after this, if it's still quiet
+CHECK_SALT   = 'display-check'
+CHECK_DAYS   = 30                    # the email's links work this long
 
 STATE_FIELDS = ['retired_at', 'problem', 'problem_at', 'replacement_sent_at', 'replaced_by']
 
@@ -73,7 +86,8 @@ def restore(placard_id, staff=False):
             raise DisplayConflict(f'{placard.short_code} was taken out of service by Cleanpulse. Contact us to use it again.')
     placard.retired_at = placard.problem_at = placard.replacement_sent_at = placard.replaced_by = None
     placard.problem = ''
-    placard.save(update_fields=STATE_FIELDS)
+    placard.snoozed_until = timezone.now() + SNOOZE      # someone just said it's up
+    placard.save(update_fields=[*STATE_FIELDS, 'snoozed_until'])
     return placard
 
 
@@ -102,3 +116,47 @@ def hand_over(old, new):
     old.retired_at  = old.retired_at or timezone.now()
     old.replaced_by = new
     old.save(update_fields=['retired_at', 'replaced_by'])
+
+
+# ── Quiet placards ────────────────────────────────────────────────────────────
+
+def quiet():
+    """
+    Placards to ask about. Used since the business put it up, then nothing for
+    QUIET_AFTER; one email per quiet spell. After "it's still up" we ask once more
+    when the snooze ends, if it still hasn't been used.
+    """
+    now = timezone.now()
+    return (
+        Placard.objects
+        .annotate(last_used=Greatest('last_nfc_at', 'last_qr_at'))      # Postgres ignores nulls
+        .filter(IN_SERVICE, problem='', organization__isnull=False, organization__is_test=False,
+                location__active=True, claimed_at__lt=F('last_used'), last_used__lte=now - QUIET_AFTER)
+        .filter(Q(snoozed_until__isnull=True) | Q(snoozed_until__lte=now))
+        .filter(
+            Q(last_used__gte=now - QUIET_WINDOW)
+            & (Q(quiet_email_at__isnull=True) | Q(quiet_email_at__lt=F('last_used')))
+            | Q(snoozed_until__isnull=False, quiet_email_at__lt=F('snoozed_until'))
+        )
+    )
+
+
+def check_token(placard):
+    """Signed link for the email: answers for this placard, while this business has it."""
+    return signing.dumps([str(placard.id), str(placard.organization_id)], salt=CHECK_SALT)
+
+
+def placard_for_token(token):
+    """The placard a link is about, or None if the link is invalid, too old or out of date."""
+    try:
+        placard_id, org_id = signing.loads(token or '', salt=CHECK_SALT, max_age=CHECK_DAYS * 86400)
+    except (signing.BadSignature, ValueError):
+        return None
+    return Placard.objects.select_related('location').filter(
+        id=placard_id, organization_id=org_id, replaced_by__isnull=True,
+    ).first()
+
+
+def confirm_still_up(placard):
+    placard.snoozed_until = timezone.now() + SNOOZE
+    placard.save(update_fields=['snoozed_until'])

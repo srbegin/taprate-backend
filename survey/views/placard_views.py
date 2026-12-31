@@ -5,6 +5,7 @@ Public:
   GET  placards/<id>/              status for the /p and /t entry pages
   POST placards/<id>/session/      mint a survey session (customer scan/tap)
   POST placards/<id>/tap/          note a tap or scan that starts no session
+  GET/POST placards/check/         "is it still up?" email link (signed token, no sign-in)
 Business (signed in):
   GET  placards/code/<code>/       look up a placard by its printed short code
   POST placards/<id>/claim/        attach to a location (existing or new), or replace a placard
@@ -36,7 +37,7 @@ from rest_framework.views import APIView
 from ..defaults import default_survey_for
 from ..displays import (
     DAMAGED, IN_SERVICE, MISSING, REPLACEMENT_NEEDED, DisplayConflict,
-    clean_position, hand_over, mark_sent, report_problem, restore, retire,
+    clean_position, confirm_still_up, hand_over, mark_sent, placard_for_token, report_problem, restore, retire,
 )
 from ..models import Location, NfcTag, Placard, PlacardBatch, User
 from ..pairing import PairingConflict, pair, record_use, tag_problem, unpair
@@ -166,6 +167,51 @@ class PlacardTapView(APIView):
         via = 'qr' if request.data.get('via') == 'qr' else 'nfc'
         record_use(get_object_or_404(Placard, id=pk).id, via)
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class PlacardCheckView(APIView):
+    """
+    The "is it still up?" email's link; the signed token stands in for signing in.
+      GET  ?token=…                                 what it's asking about
+      POST { token, "answer": "yes" | "gone" }      gone = the Missing button
+    """
+    permission_classes     = [AllowAny]
+    authentication_classes = []
+
+    def _reply(self, placard):
+        return Response({
+            'short_code':   placard.short_code,
+            'location':     placard.location.name if placard.location else '',
+            'position':     placard.position,
+            'last_used_at': placard.last_used_at,
+            'retired':      placard.retired_at is not None,
+        })
+
+    def _expired(self):
+        return Response({'detail': 'This link has expired.'}, status=status.HTTP_404_NOT_FOUND)
+
+    def get(self, request):
+        placard = placard_for_token(request.query_params.get('token'))
+        return self._reply(placard) if placard else self._expired()
+
+    def post(self, request):
+        placard = placard_for_token(request.data.get('token'))
+        if not placard:
+            return self._expired()
+        answer = request.data.get('answer')
+        try:
+            if answer == 'gone':
+                placard = report_problem(placard.id, MISSING)
+            elif answer != 'yes':
+                return Response({'detail': 'Answer yes or gone.'}, status=status.HTTP_400_BAD_REQUEST)
+            elif placard.retired_at:
+                return Response({'detail': 'It’s already out of service. You can put it back from Restrooms.'},
+                                status=status.HTTP_409_CONFLICT)
+            else:
+                confirm_still_up(placard)
+        except DisplayConflict as e:
+            return _conflict(e)
+        return self._reply(placard)
 
 
 # ── Business ──────────────────────────────────────────────────────────────────

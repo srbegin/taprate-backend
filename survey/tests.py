@@ -1159,6 +1159,118 @@ class DisplayLifecycleTests(TestCase):
         self.assertNotIn('<b>Acme', kwargs['html_body'])
 
 
+class QuietDisplayTests(TestCase):
+    """The "is it still up?" email (displays.quiet)."""
+
+    def setUp(self):
+        self.org      = make_org(cleanpulse=trial())
+        self.user     = make_user(self.org)
+        self.location = Location.objects.create(organization=self.org, product=CLEANPULSE, name='<i>Men</i>')
+        self.placard  = self.place('CP-AAAA', used=20)
+
+    def ago(self, days):
+        return timezone.now() - timedelta(days=days) if days is not None else None
+
+    def place(self, code, used=None, claimed=60, **fields):
+        return Placard.objects.create(**{
+            'short_code': code, 'organization': self.org, 'location': self.location, 'position': 'Stall 2',
+            'claimed_at': self.ago(claimed), 'last_qr_at': self.ago(used), **fields})
+
+    def codes(self):
+        from .displays import quiet
+        return sorted(quiet().values_list('short_code', flat=True))
+
+    def send(self, result=True):
+        with mock.patch.object(tasks, '_send_email', return_value=result) as send:
+            tasks.send_quiet_display_email(str(self.org.id), CLEANPULSE)
+        return send
+
+    def token(self):
+        from .displays import check_token
+        return check_token(self.placard)
+
+    def answer(self, answer, token=None):
+        return APIClient().post('/api/placards/check/', {'token': token or self.token(), 'answer': answer}, format='json')
+
+    def test_who_is_asked_about(self):
+        self.place('CP-USED', used=20, last_nfc_at=self.ago(3))        # tapped lately, though not scanned
+        self.place('CP-LONG', used=45)                                 # quiet too long to be news
+        self.place('CP-NEVR')                                          # never used
+        self.place('CP-CHCK', used=20, claimed=1)                      # only our check tap, before it was put up
+        self.place('CP-GONE', used=20, retired_at=self.ago(5))
+        self.place('CP-DMGD', used=20, problem='damaged')
+        self.place('CP-STCK', used=20, organization=None, location=None)
+        closed = Location.objects.create(organization=self.org, product=CLEANPULSE, name='Closed', active=False)
+        self.place('CP-CLSD', used=20, location=closed)
+        self.assertEqual(self.codes(), ['CP-AAAA'])
+
+    def test_one_email_per_business_and_quiet_spell(self):
+        self.place('CP-BBBB', used=16)
+        with mock.patch.object(tasks.send_quiet_display_email, 'delay') as delay:
+            tasks.check_quiet_displays()
+        delay.assert_called_once_with(str(self.org.id), CLEANPULSE)
+        self.assertIn('CP-BBBB', self.send().call_args.kwargs['text_body'])
+        self.send().assert_not_called()
+        # Used again, then quiet again: a new spell
+        Placard.objects.filter(short_code='CP-AAAA').update(last_qr_at=self.ago(15), quiet_email_at=self.ago(18))
+        self.assertEqual(self.codes(), ['CP-AAAA'])
+
+    def test_failed_or_disabled_email_is_not_counted_as_sent(self):
+        self.send(result=None)
+        self.assertEqual(self.codes(), ['CP-AAAA'])
+
+    def test_respects_alert_switch_and_access(self):
+        Organization.objects.update(alerts_enabled=False)
+        self.send().assert_not_called()
+        Organization.objects.update(alerts_enabled=True)
+        Subscription.objects.update(**expired_trial())
+        self.send().assert_not_called()
+
+    def test_email_escapes_names_and_links_to_the_check_page(self):
+        kwargs = self.send().call_args.kwargs
+        self.assertEqual(kwargs['to'], 'owner@example.com')
+        self.assertNotIn('<i>Men', kwargs['html_body'])
+        self.assertIn('/check?token=', kwargs['text_body'])
+
+    def test_opening_the_link_changes_nothing(self):
+        res = APIClient().get('/api/placards/check/', {'token': self.token()})
+        self.assertEqual((res.data['position'], res.data['retired']), ('Stall 2', False))
+        self.placard.refresh_from_db()
+        self.assertEqual((self.placard.retired_at, self.placard.snoozed_until), (None, None))
+
+    def test_yes_snoozes_then_asks_once_more(self):
+        self.send()
+        self.assertEqual(self.answer('yes').status_code, 200)
+        self.assertEqual(self.codes(), [])
+        Placard.objects.update(last_qr_at=self.ago(51), quiet_email_at=self.ago(31), snoozed_until=self.ago(1))
+        self.assertEqual(self.codes(), ['CP-AAAA'])
+        self.send()
+        self.assertEqual(self.codes(), [])
+
+    def test_gone_is_the_missing_button(self):
+        with mock.patch.object(tasks.send_replacement_request, 'delay') as mail, self.captureOnCommitCallbacks(execute=True):
+            self.assertTrue(self.answer('gone').data['retired'])
+            self.assertEqual(self.answer('gone').status_code, 200)       # clicked twice
+        mail.assert_called_once()
+        self.assertEqual(self.answer('yes').status_code, 409)
+
+    def test_putting_it_back_counts_as_still_up(self):
+        self.answer('gone')
+        api(self.user, CLEANPULSE).post(f'/api/dashboard/placards/{self.placard.id}/restore/')
+        self.assertEqual(self.codes(), [])
+
+    def test_bad_expired_and_outdated_links(self):
+        token = self.token()
+        self.assertEqual(self.answer('gone', token=token + 'x').status_code, 404)
+        self.assertEqual(self.answer('gone', token='nonsense').status_code, 404)
+        self.assertEqual(APIClient().get('/api/placards/check/').status_code, 404)
+        with mock.patch('django.core.signing.time.time', return_value=(timezone.now() + timedelta(days=31)).timestamp()):
+            self.assertEqual(self.answer('gone', token=token).status_code, 404)
+        Placard.objects.update(organization=make_org('Other'))
+        self.assertEqual(self.answer('gone', token=token).status_code, 404)
+        self.assertIsNone(Placard.objects.get().retired_at)
+
+
 class CleanpulseDashboardTests(TestCase):
 
     def setUp(self):
